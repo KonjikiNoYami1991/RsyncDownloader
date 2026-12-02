@@ -1,1 +1,374 @@
 # RsyncDownloader
+
+🇮🇹 Italiano · [🇬🇧 English](README.en.md)
+
+**Navigatore a doppio pannello e downloader basato su rsync over SSH**, pensato per recuperare grandi quantità di dati (decine o centinaia di GB) da una macchina remota che ha solo SSH: niente FTP, niente SFTP obbligatorio. Il caso d'uso principale è una **VM con Nextcloud**, ma funziona con qualsiasi server Linux/Unix raggiungibile in SSH.
+
+L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la VM, a destra il tuo computer**. Trascini da sinistra a destra (oppure Ctrl+D) e rsync fa il resto: ripresa automatica, retry, verifica a checksum.
+
+![Finestra principale, tema scuro](docs/screenshot-it-dark.png)
+
+| Tema chiaro (inglese) | Tema intermedio | Alto contrasto |
+|---|---|---|
+| ![Tema chiaro](docs/screenshot-en-light.png) | ![Tema intermedio](docs/screenshot-it-medium.png) | ![Alto contrasto](docs/screenshot-en-contrast.png) |
+
+---
+
+## Indice
+
+- [Funzioni](#funzioni)
+- [Come funziona](#come-funziona)
+- [Requisiti](#requisiti)
+- [Installazione](#installazione)
+- [Preparare la VM](#preparare-la-vm)
+- [Uso dell'interfaccia grafica](#uso-dellinterfaccia-grafica)
+- [Uso da riga di comando](#uso-da-riga-di-comando)
+- [Recuperare i dati di Nextcloud](#recuperare-i-dati-di-nextcloud)
+- [Velocità: consigli per 50 GB e oltre](#velocità-consigli-per-50-gb-e-oltre)
+- [Accessibilità](#accessibilità)
+- [Lingua e temi](#lingua-e-temi)
+- [Creare gli eseguibili](#creare-gli-eseguibili)
+- [Risoluzione dei problemi](#risoluzione-dei-problemi)
+- [Sviluppo](#sviluppo)
+- [Fonti](#fonti)
+
+## Funzioni
+
+- **Doppio pannello**: remoto a sinistra, locale a destra. Si scarica con il trascinamento, con il pulsante «Scarica ▶» o con Ctrl+D.
+- **Solo rsync e SSH**: la navigazione remota usa `rsync --list-only`, quindi sul server servono soltanto `sshd` e `rsync`. Funziona anche quando i file si leggono solo con `sudo`.
+- **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso.
+- **Retry intelligenti**: rete, timeout e SSH caduto si ritentano da soli, con attesa crescente (10 s, 20 s, 40 s… fino a 5 minuti).
+- **Verifica a checksum** al termine. È un secondo passaggio in sola lettura che segnala i file diversi o mancanti.
+- **Trasferimenti paralleli**: una cartella grande si divide in sottocartelle, ognuna con il suo rsync. Così si usano più core per la cifratura SSH e più flussi TCP.
+- **Tutto il potenziale di rsync**:
+  - limite di banda e compressione zstd/lz4 negoziata;
+  - cifrario SSH a scelta e copia senza delta per la LAN;
+  - `--append-verify` per i file enormi e preallocazione;
+  - esclusioni personalizzate e prova a secco (`--dry-run`).
+- **Strumenti Nextcloud**:
+  - trova la data directory leggendo `config.php` ed elenca gli utenti;
+  - avvisa se è attiva la **cifratura lato server**;
+  - preset che salta anteprime, cache e upload incompleti;
+  - modalità manutenzione via `occ`, anche automatica durante la coda.
+- **Gestione siti** come in FileZilla. I profili si salvano, le password mai.
+- **Coda** con avanzamento, velocità, tempo rimasto, file corrente, pausa/riprendi/annulla e log rsync completo per ogni elemento.
+- **Controllo dello spazio libero** prima di scaricare.
+- **Non cancella mai nulla**, né in locale né sul server: `--delete` non viene mai usato.
+- **Multipiattaforma**:
+  - Linux (qualsiasi distro);
+  - macOS (con rsync 3.x di Homebrew);
+  - Windows (cwRsync, MSYS2 o WSL, con conversione automatica dei percorsi).
+- **Accessibile, in italiano e inglese**, con temi Chiaro, Intermedio, Scuro e Alto contrasto.
+- **Riga di comando** completa per server, NAS e container senza interfaccia grafica.
+
+## Come funziona
+
+```mermaid
+flowchart LR
+    GUI["GUI PySide6 / CLI"] --> Core["Motore (solo libreria standard)"]
+    Core -->|"rsync --list-only"| SSH["ssh"]
+    Core -->|"rsync -rlt --partial-dir ..."| SSH
+    SSH --> VM["VM: sshd + rsync (eventualmente via sudo)"]
+```
+
+| Operazione | Comando usato sotto il cofano |
+|---|---|
+| Elencare una cartella | `rsync --list-only utente@vm:/percorso/` |
+| Calcolare la dimensione | `rsync -r --list-only` con le esclusioni attive |
+| Scaricare | `rsync -rlt --partial-dir=.rsync-partial --info=progress2 --timeout=300 …` |
+| Verificare | `rsync -rlt --dry-run --checksum --itemize-changes …` |
+| Leggere `config.php` di Nextcloud | un piccolo `rsync` del file in una cartella temporanea |
+| Manutenzione Nextcloud | `ssh vm '<comando occ> maintenance:mode --on/--off'` |
+
+Le opzioni di SSH sono pensate per i trasferimenti lunghi:
+- `ServerAliveInterval` per accorgersi presto di una connessione morta;
+- `BatchMode`, così non resta mai appeso in attesa di una password;
+- `StrictHostKeyChecking=accept-new`: alla prima connessione la chiave dell'host viene accettata e salvata, poi un eventuale cambio viene segnalato.
+
+## Requisiti
+
+| Dove | Cosa serve |
+|---|---|
+| **Computer locale** | Python ≥ 3.9 (solo se non usi l'eseguibile), **rsync ≥ 3.1**, client OpenSSH |
+| **Linux** | rsync e openssh dal gestore pacchetti; per la GUI le librerie Qt di sistema (le installa `install.sh`) |
+| **macOS** | `brew install rsync` (l'`openrsync` di sistema di macOS 15.4+ non va bene: viene rilevato e scartato) |
+| **Windows** | uno tra **cwRsync** (consigliato), **MSYS2** (`pacman -S rsync openssh`) o **WSL** con `rsync` e `openssh-client` |
+| **VM remota** | `sshd`, `rsync` installato e un utente che possa leggere i file (direttamente o via `sudo`) |
+
+La GUI usa **PySide6** (Qt 6, licenza LGPL). Il motore e la CLI usano solo la libreria standard di Python.
+
+## Installazione
+
+### Linux (qualsiasi distro) e macOS
+
+```bash
+git clone https://github.com/KonjikiNoYami1991/RsyncDownloader.git
+```
+
+```bash
+cd RsyncDownloader
+```
+
+```bash
+./install.sh
+```
+
+`install.sh`:
+1. installa rsync, ssh, Python e le librerie Qt. Riconosce apt, dnf, yum, zypper, pacman, apk, xbps e brew;
+2. crea un ambiente virtuale in `~/.local/share/rsyncdl/venv`;
+3. crea i comandi `rsyncdl` e `rsyncdl-gui` in `~/.local/bin` e la voce nel menu delle applicazioni.
+
+Si può rilanciare per aggiornare. Opzioni utili:
+
+| Opzione | Effetto |
+|---|---|
+| `--cli-only` | solo riga di comando (NAS, LXC, server, Alpine) |
+| `--no-system-packages` | non tocca i pacchetti di sistema |
+| `--dry-run` | mostra cosa farebbe |
+| `--uninstall` | rimuove tutto tranne la configurazione |
+
+> Su **Alpine** (musl) PySide6 non è disponibile: lo script installa in automatico solo la CLI.
+
+### Windows
+
+1. Installa **rsync**, scegliendo una di queste strade:
+   - [cwRsync](https://www.itefix.net/cwrsync), consigliato perché include `ssh.exe` (anche `choco install rsync`);
+   - MSYS2: `pacman -S rsync openssh`;
+   - WSL: `wsl --install`, poi nella distro `sudo apt install rsync openssh-client`.
+2. Installa Python 3.9+ (es. `winget install -e --id Python.Python.3.13`).
+3. Nella cartella del progetto:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+```
+
+Trovi **RsyncDownloader** nel menu Start. Il programma cerca da solo cwRsync, MSYS2 e WSL; puoi forzare la scelta da *Strumenti → rsync locale…*.
+
+> Con cwRsync e WSL la chiave privata deve avere permessi stretti. Se ssh la rifiuta («UNPROTECTED PRIVATE KEY»), copiala nella home di quell'ambiente: `~/.ssh` dentro WSL, oppure la cartella `.ssh` del profilo per cwRsync.
+
+### Eseguibili pronti
+
+Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una cartella con `RsyncDownloader` (GUI) e `rsyncdl` (CLI), più archivio e SHA256. Vedi [Creare gli eseguibili](#creare-gli-eseguibili).
+
+## Preparare la VM
+
+1. **Chiave SSH** (consigliata rispetto alla password):
+
+   ```bash
+   ssh-keygen -t ed25519
+   ```
+
+   ```bash
+   ssh-copy-id utente@ip-della-vm
+   ```
+
+2. **rsync sulla VM**: `sudo apt install rsync` (oppure dnf, zypper, apk…).
+
+3. **Permessi di lettura.** I dati di Nextcloud appartengono a `www-data`. Le strade possibili, dalla più sicura:
+
+   - **ACL in sola lettura** (consigliata: niente sudo, nessun permesso di scrittura):
+
+     ```bash
+     sudo setfacl -R -m u:utente:rX /percorso/della/data
+     ```
+
+   - **sudo senza password solo per rsync**: in quel caso spunta *Usa sudo*. Crea la regola con `sudo visudo -f /etc/sudoers.d/rsyncdl`:
+
+     ```text
+     utente ALL=(root) NOPASSWD: /usr/bin/rsync
+     ```
+
+     ⚠️ rsync come root può leggere **e scrivere** qualunque file: è una regola potente. Toglila a recupero finito, con `sudo rm /etc/sudoers.d/rsyncdl`.
+
+## Uso dell'interfaccia grafica
+
+1. **Connetti**: inserisci host, utente e (se serve) la chiave nella barra in alto, spunta *Usa sudo* se necessario e premi **Connetti**. Con *File → Gestione siti* (Ctrl+S) salvi i profili come in FileZilla.
+2. **Naviga a sinistra** nella VM: Invio o doppio clic per entrare, Backspace per salire, Ctrl+L per scrivere un percorso.
+3. **Scegli a destra** la cartella locale di destinazione: il badge mostra lo spazio libero.
+4. **Scarica**: trascina da sinistra a destra, oppure seleziona e premi **Scarica ▶** o Ctrl+D. Con il tasto destro hai anche *Scarica in…*, *Calcola dimensione* e *Copia percorso*.
+5. **Coda**: avanzamento, velocità, tempo rimasto e file corrente. Pausa, Riprendi (anche per ritentare i falliti), Annulla e Apri log. Alla fine parte la verifica a checksum.
+
+### Scorciatoie da tastiera
+
+| Tasto | Azione |
+|---|---|
+| Ctrl+D | scarica la selezione nella cartella locale aperta |
+| Alt+1 / Alt+2 / Alt+3 | vai al pannello remoto / locale / alla coda |
+| Invio | apri cartella (o scarica il file) |
+| Backspace | cartella superiore |
+| F5 | aggiorna il pannello remoto |
+| Ctrl+L | scrivi un percorso remoto |
+| Maiusc+F10 | menu contestuale |
+| Ctrl+S | gestione siti |
+| Alt+lettera sottolineata | vai al campo corrispondente |
+| F1 | guida rapida |
+
+### Opzioni rsync (scheda «Opzioni rsync»)
+
+| Opzione | Quando usarla |
+|---|---|
+| Trasferimenti simultanei + Dividi le cartelle | LAN veloce e CPU con più core: 3-4 rsync in parallelo |
+| Limite di banda | non saturare rete o disco di una VM in produzione |
+| Compressione | solo su Internet/VPN lente; foto e video non si comprimono |
+| Copia senza delta | LAN gigabit o più veloce |
+| Ripresa accodando | file enormi (immagini disco, video) |
+| Scansione completa | percentuale precisa (avvio più lento con milioni di file) |
+| Verifica a checksum al termine | attiva di default: è la garanzia che i dati sono integri |
+| Prova | vedere cosa verrebbe copiato senza scrivere nulla |
+
+## Uso da riga di comando
+
+```bash
+rsyncdl ls admin@10.0.0.5:/var/www/nextcloud/data --sudo
+```
+
+```bash
+rsyncdl nc-info admin@10.0.0.5 --sudo
+```
+
+```bash
+rsyncdl get admin@10.0.0.5:/var/www/nextcloud/data/alice ~/recupero --sudo --nc-auto --jobs 4 --split
+```
+
+```bash
+rsyncdl get --profile vm-nextcloud /mnt/ncdata ~/recupero --maintenance --occ "sudo -n -u www-data php /var/www/nextcloud/occ"
+```
+
+`rsyncdl --help` e `rsyncdl get --help` mostrano tutte le opzioni. I messaggi seguono la lingua del sistema; si può forzare con `--lang it|en`.
+
+Codici di uscita:
+
+| Codice | Significato |
+|---|---|
+| 0 | tutto ok |
+| 1 | errore |
+| 4 | alcuni trasferimenti falliti |
+| 5 | la verifica ha trovato differenze |
+| 130 | interrotto (Ctrl+C): rilanciando lo stesso comando si riprende |
+
+Per trasferimenti lunghi via SSH su un server, conviene lanciare la CLI dentro `tmux` o `screen`.
+
+## Recuperare i dati di Nextcloud
+
+1. Collegati con *Usa sudo* (o con l'ACL di sola lettura), apri la scheda **Nextcloud** e premi **Rileva**. Il programma:
+   - legge `config.php` nei percorsi più comuni e ricava `datadirectory`;
+   - elenca gli utenti (le cartelle che contengono `files/`) e le Group folders;
+   - **avvisa se è attiva la cifratura lato server**. In quel caso i file sul disco sono cifrati e vanno prima decifrati con `occ encryption:decrypt-all`, oppure scaricati dal client Nextcloud.
+2. Scegli cosa includere:
+   - versioni precedenti (`files_versions`);
+   - cestino (`files_trashbin`);
+   - Group folders.
+
+   Il preset esclude sempre `appdata_*` (anteprime, rigenerabili e spesso enormi), `<utente>/cache`, `<utente>/uploads` e i file `*.ocTransferId*.part`.
+3. Per una **copia coerente**, imposta il comando `occ` e spunta *Attivala all'avvio della coda e disattivala alla fine*. Gli utenti resteranno bloccati durante la copia. Esempi di comando:
+   - installazione classica: `sudo -n -u www-data php /var/www/nextcloud/occ`
+   - Docker: `docker exec -u www-data nextcloud php occ`
+   - Snap: `sudo -n nextcloud.occ`
+4. Premi **Scarica gli utenti spuntati**: i dati arrivano in `<cartella locale>/nextcloud-<host>/<utente>/files/…`, come normali file.
+
+> I file su **storage esterni** (SMB, S3…) non sono nella data directory: vanno presi alla fonte. Se un giorno ricarichi i file in un Nextcloud, dopo la copia serve `occ files:scan --all`.
+
+## Velocità: consigli per 50 GB e oltre
+
+- **LAN gigabit o più veloce**:
+  - cifrario `aes128-gcm@openssh.com` nel sito (CPU con AES-NI);
+  - «Copia senza delta»;
+  - 3-4 trasferimenti simultanei con «Dividi le cartelle».
+
+  Un solo flusso SSH usa un solo core per la cifratura e spesso è quello il collo di bottiglia, non la rete.
+- **Internet o VPN**: compressione attiva (rsync negozia zstd o lz4) e, se la VM è in produzione, un limite di banda.
+- **Molti file piccoli** (foto, documenti): conviene dividere in parallelo. **Pochi file enormi**: meglio un solo rsync con «Ripresa accodando».
+- La **verifica a checksum** rilegge tutti i dati sui due lati. Su 50 GB richiede tempo, ma è ciò che garantisce che la copia sia integra.
+
+## Accessibilità
+
+Progettata seguendo le WCAG 2.1/2.2 livello AA.
+
+- **Contrasto** del testo almeno 4.5:1 in ogni tema; nel tema **Alto contrasto** almeno 7:1. Lo verifica un test automatico (`tests/test_theme.py`).
+- **Tastiera**:
+  - tutto è raggiungibile senza mouse, con un ordine di tabulazione logico;
+  - etichette con scorciatoia Alt+lettera;
+  - il trascinamento ha sempre un'alternativa da tastiera (Ctrl+D, pulsante «Scarica»).
+- **Focus visibile**: bordo di 2 px in un colore dedicato su ogni controllo.
+- **Screen reader**:
+  - nome e descrizione accessibili su ogni controllo, comprese le icone senza testo;
+  - testo accessibile per righe e percentuali;
+  - annunci a fine operazione (Qt ≥ 6.8).
+- **Non solo colore**: gli esiti hanno sempre testo e simbolo (✔ ⚠ ✖).
+- **Dimensione del testo**: si rispetta quella di sistema; titoli e interfaccia scalano con lo zoom dell'OS.
+- **Bersagli ampi**: pulsanti alti almeno 32 px.
+- **Animazioni** brevi e disattivabili (*Visualizza → Animazioni*).
+
+## Lingua e temi
+
+- **Lingua**: italiano o inglese, scelta in automatico dalla lingua del sistema. Si cambia da *Visualizza → Lingua / Language* (il programma propone il riavvio). Per la CLI c'è `--lang`; per entrambe vale anche la variabile `RSYNCDL_LANG=it|en`.
+- **Temi**: Segui il sistema, Chiaro, Intermedio (grigio medio, riposante), Scuro, Alto contrasto. Si cambiano al volo da *Visualizza → Tema*.
+
+## Creare gli eseguibili
+
+| Sistema | Comando | Risultato |
+|---|---|---|
+| Linux / macOS | `./build.sh` | `dist/RsyncDownloader-<ver>-<os>-<arch>/` + `.tar.gz` + `.sha256` |
+| Windows | `build.bat` (doppio clic) o `build.ps1` | `dist\RsyncDownloader-<ver>-windows-x64\` + `.zip` + `.sha256` |
+
+- Senza opzioni installa le versioni esatte di `requirements.lock`, quindi la build è riproducibile.
+- Con `--update` / `-Update` aggiorna le dipendenze. Se la build o il selftest falliscono, il lock precedente viene ripristinato.
+- Ogni eseguibile viene provato con `--selftest` prima di creare l'archivio.
+- La build usa PyInstaller in modalità `--onedir` senza UPX, quindi viene segnalata meno spesso dagli antivirus. La soluzione definitiva è la firma digitale.
+- rsync **non** è incluso: si usa quello del sistema.
+
+## Risoluzione dei problemi
+
+| Messaggio | Causa e soluzione |
+|---|---|
+| *Autenticazione rifiutata* | utente, chiave o password errati; prova `ssh utente@host` da terminale |
+| *La chiave dell'host è cambiata* | VM reinstallata? Verifica, poi `ssh-keygen -R <host>` |
+| *sudo chiede la password* | manca la regola NOPASSWD (vedi [Preparare la VM](#preparare-la-vm)) |
+| *Permesso negato su …* | i file sono di `www-data`: attiva *Usa sudo* o l'ACL di sola lettura |
+| *rsync non è installato sulla VM* | `sudo apt install rsync` sulla VM |
+| *Trovato openrsync* (macOS) | `brew install rsync` |
+| *Nessun rsync utilizzabile* (Windows) | installa cwRsync, MSYS2 o WSL; poi *Strumenti → rsync locale…* |
+| *Could not load the Qt platform plugin "xcb"* (Linux) | manca `libxcb-cursor0` (Debian/Ubuntu) o `xcb-util-cursor` (Fedora/Arch); `install.sh` prova a installarlo |
+| *trasferimento parziale: file spariti* (codice 24) | normale su un Nextcloud in uso; per evitarlo usa la manutenzione |
+| *Verifica: N file diversi* | seleziona gli elementi e premi **Riprendi**: rsync riallinea solo ciò che serve |
+
+- **Log**: *Strumenti → Apri cartella dei log*. Ogni trasferimento ha il suo log rsync con l'elenco completo dei file.
+  - Linux: `~/.local/state/rsyncdl/logs`
+  - macOS: `~/Library/Application Support/RsyncDownloader/logs`
+  - Windows: `%LOCALAPPDATA%\RsyncDownloader\logs`
+- **Configurazione**: `config.json` nella cartella di configurazione (Linux: `~/.config/rsyncdl`). Le password non vengono mai salvate.
+
+## Sviluppo
+
+```text
+rsyncdl/
+  core.py      motore: backend rsync, SSH, elenco remoto, lavori, Nextcloud, config (solo stdlib)
+  cli.py       riga di comando
+  gui.py       interfaccia PySide6
+  theme.py     palette, icone SVG, foglio di stile, contrasti
+  i18n.py      traduzioni (frasi sorgente in italiano) + i18n_en.py
+tests/         test unitari e end-to-end con un finto ssh (tests/fakessh.sh)
+```
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+.venv/bin/pip install -e ".[gui]" pytest ruff
+```
+
+```bash
+./check.sh
+```
+
+`check.sh` esegue `bash -n`, ShellCheck, ruff e pytest. I test end-to-end usano rsync reale e un finto `ssh` che esegue il comando «remoto» in locale. Coprono navigazione, download, ripresa dopo pausa, retry dopo caduta di SSH, esclusioni Nextcloud, verifica e GUI in modalità offscreen. Le frasi nuove vanno marcate con `_()` e tradotte in `rsyncdl/i18n_en.py`: un test verifica che non ne manchi nessuna.
+
+## Fonti
+
+- [rsync(1) — pagina man (Debian)](https://manpages.debian.org/trixie/rsync/rsync.1.en.html): opzioni e codici di uscita
+- [Nextcloud — Backup](https://docs.nextcloud.com/server/stable/admin_manual/maintenance/backup.html) e [comandi occ di sistema](https://docs.nextcloud.com/server/latest/admin_manual/occ_system.html): data directory e modalità manutenzione
+- [macOS Sequoia: rsync sostituito da openrsync (heise)](https://heise.de/-10350663) e [approfondimento di M. Tsai](https://mjtsai.com/blog/2025/06/06/sequoias-new-rsync/)
+- [cwRsync](https://www.itefix.net/cwrsync/) e [MSYS2 — percorsi del filesystem](https://www.msys2.org/docs/filesystem-paths/)
+- [Qt ≥ 6.5 richiede libxcb-cursor0 (forum Qt)](https://forum.qt.io/topic/163623/library-problem-libxcb-cursor0-libxcb-cursor-dev/5)
+- [WCAG 2.2](https://www.w3.org/TR/WCAG22/): linee guida di accessibilità

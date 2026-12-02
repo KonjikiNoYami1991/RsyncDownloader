@@ -1,18 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "rsyncdl"
 version = "1.0.0"
 description = "Navigatore a doppio pannello e downloader rsync over SSH (Linux, macOS, Windows)"
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.optional-dependencies]
-gui = ["PySide6>=6.6"]
+gui = ["PySide6-Essentials>=6.6,<7"]
 
 [project.scripts]
 rsyncdl = "rsyncdl.cli:main"
 
 [project.gui-scripts]
 rsyncdl-gui = "rsyncdl.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["rsyncdl*"]
+
+[tool.setuptools.package-data]
+rsyncdl = ["resources/*"]
 
 [tool.ruff]
 target-version = "py39"
@@ -25,3 +36,6 @@ ignore = ["RUF001", "RUF002", "RUF003", "B008"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff.lint.per-file-ignores]
+"rsyncdl/i18n_en.py" = ["E501"]

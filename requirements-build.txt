@@ -1,0 +1,3 @@
+# Strumenti di build (solo per creare gli eseguibili)
+pyinstaller>=6.10
+pillow>=10        # PyInstaller la usa per convertire l'icona PNG nel formato dell'exe

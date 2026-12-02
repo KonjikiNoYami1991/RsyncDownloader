@@ -1,0 +1,5 @@
+# Versioni esatte dell'ultima build riuscita (aggiornate da build.ps1 -Update / build.sh --update).
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+pyinstaller==6.22.3
+pillow==13.0.0

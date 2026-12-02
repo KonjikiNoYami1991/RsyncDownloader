@@ -27,7 +27,8 @@ Changelog
 1.0.0 - 2026-12-02
     Aggiunto: prima versione. Backend Linux/macOS/cwRsync/MSYS2/WSL, navigazione
     remota via rsync --list-only, coda di download con retry e ripresa, divisione
-    parallela, preset e strumenti Nextcloud, verifica a checksum, profili salvati.
+    parallela, preset e strumenti Nextcloud, verifica a checksum, profili salvati,
+    interfaccia in italiano e inglese, temi Chiaro/Intermedio/Scuro/Alto contrasto.
 """
 
 from __future__ import annotations
@@ -46,10 +47,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
-from collections.abc import Iterable, Sequence
+
+from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
@@ -60,29 +63,29 @@ IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
 
 # Significato dei codici di uscita di rsync (man rsync, sezione EXIT VALUES).
-# 255 non è di rsync: è ssh che non riesce a collegarsi o a autenticarsi.
+# 255 non è di rsync: è ssh che non riesce a collegarsi o ad autenticarsi.
 RSYNC_EXIT = {
-    0: "completato",
-    1: "errore di sintassi o di utilizzo",
-    2: "protocollo incompatibile",
-    3: "errore nella selezione di file o cartelle in ingresso/uscita",
-    4: "azione non supportata (opzione non disponibile su uno dei due lati?)",
-    5: "errore all'avvio del protocollo client-server",
-    10: "errore di I/O sul socket (rete caduta?)",
-    11: "errore di I/O su file (disco pieno o permessi?)",
-    12: "errore nel flusso dati del protocollo (connessione interrotta?)",
-    13: "errore nella diagnostica del programma",
-    14: "errore nel codice IPC",
-    20: "interrotto da segnale (annullato)",
-    21: "errore restituito da waitpid()",
-    22: "errore di allocazione memoria",
-    23: "trasferimento parziale: alcuni file non sono stati letti (permessi?)",
-    24: "trasferimento parziale: alcuni file sono spariti durante la copia",
-    25: "raggiunto il limite --max-delete",
-    30: "timeout durante l'invio/ricezione dati",
-    35: "timeout in attesa della connessione",
-    127: "comando non trovato (rsync assente sul server o nel PATH?)",
-    255: "errore SSH (host irraggiungibile, autenticazione o chiave host)",
+    0: N_("completato"),
+    1: N_("errore di sintassi o di utilizzo"),
+    2: N_("protocollo incompatibile"),
+    3: N_("errore nella selezione di file o cartelle in ingresso/uscita"),
+    4: N_("azione non supportata (opzione non disponibile su uno dei due lati?)"),
+    5: N_("errore all'avvio del protocollo client-server"),
+    10: N_("errore di I/O sul socket (rete caduta?)"),
+    11: N_("errore di I/O su file (disco pieno o permessi?)"),
+    12: N_("errore nel flusso dati del protocollo (connessione interrotta?)"),
+    13: N_("errore nella diagnostica del programma"),
+    14: N_("errore nel codice IPC"),
+    20: N_("interrotto da segnale (annullato)"),
+    21: N_("errore restituito da waitpid()"),
+    22: N_("errore di allocazione memoria"),
+    23: N_("trasferimento parziale: alcuni file non sono stati letti (permessi?)"),
+    24: N_("trasferimento parziale: alcuni file sono spariti durante la copia"),
+    25: N_("raggiunto il limite --max-delete"),
+    30: N_("timeout durante l'invio/ricezione dati"),
+    35: N_("timeout in attesa della connessione"),
+    127: N_("comando non trovato (rsync assente sul server o nel PATH?)"),
+    255: N_("errore SSH (host irraggiungibile, autenticazione o chiave host)"),
 }
 # Codici per cui ha senso riprovare: rete, timeout, SSH caduto.
 RETRYABLE_EXIT = {5, 10, 11, 12, 14, 30, 35, 255}
@@ -90,6 +93,11 @@ RETRYABLE_EXIT = {5, 10, 11, 12, 14, 30, 35, 255}
 RETRY_ONCE_EXIT = {23}
 # 24 (file spariti durante la copia) è normale su un Nextcloud in uso: esito con avviso.
 WARNING_EXIT = {24}
+
+
+def exit_text(rc: int) -> str:
+    return _(RSYNC_EXIT[rc]) if rc in RSYNC_EXIT else _("codice di uscita {rc}", rc=rc)
+
 
 NC_CONFIG_CANDIDATES = (
     "/var/www/nextcloud/config/config.php",
@@ -204,39 +212,32 @@ def _decode(data: bytes) -> str:
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/]?(.*)$")
 
 
-def win_to_cygdrive(p: str) -> str:
-    """C:\\Users\\a b -> /cygdrive/c/Users/a b ; \\\\srv\\share\\x -> //srv/share/x"""
+def _win_convert(p: str, drive_prefix: str, allow_unc: bool = True) -> str:
     m = _DRIVE_RE.match(p)
     if m:
         rest = m.group(2).replace("\\", "/")
-        return f"/cygdrive/{m.group(1).lower()}/{rest}".rstrip("/") or "/"
+        return f"{drive_prefix}{m.group(1).lower()}/{rest}".rstrip("/") or "/"
     if p.startswith(("\\\\", "//")):
+        if not allow_unc:
+            raise RsyncDlError(_(
+                "Con il backend WSL le cartelle di rete UNC (\\\\server\\share) non sono "
+                "raggiungibili direttamente: mappale come lettera di unità (es. Z:) "
+                "oppure usa il backend cwRsync."))
         return "//" + p.lstrip("\\/").replace("\\", "/")
     return p.replace("\\", "/")
+
+
+def win_to_cygdrive(p: str) -> str:
+    """C:\\Users\\a b -> /cygdrive/c/Users/a b ; \\\\srv\\share\\x -> //srv/share/x"""
+    return _win_convert(p, "/cygdrive/")
 
 
 def win_to_msys(p: str) -> str:
-    m = _DRIVE_RE.match(p)
-    if m:
-        rest = m.group(2).replace("\\", "/")
-        return f"/{m.group(1).lower()}/{rest}".rstrip("/") or "/"
-    if p.startswith(("\\\\", "//")):
-        return "//" + p.lstrip("\\/").replace("\\", "/")
-    return p.replace("\\", "/")
+    return _win_convert(p, "/")
 
 
 def win_to_wsl(p: str) -> str:
-    m = _DRIVE_RE.match(p)
-    if m:
-        rest = m.group(2).replace("\\", "/")
-        return f"/mnt/{m.group(1).lower()}/{rest}".rstrip("/") or "/"
-    if p.startswith(("\\\\", "//")):
-        raise RsyncDlError(
-            "Con il backend WSL le cartelle di rete UNC (\\\\server\\share) non sono "
-            "raggiungibili direttamente: mappale come lettera di unità (es. Z:) "
-            "oppure usa il backend cwRsync."
-        )
-    return p.replace("\\", "/")
+    return _win_convert(p, "/mnt/", allow_unc=False)
 
 
 @dataclass
@@ -293,27 +294,25 @@ def probe_rsync(argv: Sequence[str], env: dict[str, str] | None = None) -> tuple
             [*argv, "--version"], capture_output=True, timeout=20, env=full_env,
             creationflags=_popen_flags(),
         )
-    except FileNotFoundError:
-        raise RsyncDlError(f"rsync non trovato: {argv[0]}") from None
+    except (FileNotFoundError, PermissionError):
+        raise RsyncDlError(_("rsync non trovato: {path}", path=argv[0])) from None
     except subprocess.TimeoutExpired:
-        raise RsyncDlError(f"rsync non risponde: {' '.join(argv)}") from None
+        raise RsyncDlError(_("rsync non risponde: {cmd}", cmd=" ".join(argv))) from None
     out = _decode(cp.stdout + cp.stderr)
     first = out.strip().splitlines()[0] if out.strip() else ""
     if "openrsync" in out.lower():
-        raise RsyncDlError(
+        raise RsyncDlError(_(
             "Trovato openrsync (il rsync di sistema di macOS 15.4+), che non supporta "
             "--partial-dir, --info=progress2, --log-file e altre opzioni necessarie. "
-            "Installa rsync 3.x con Homebrew: brew install rsync"
-        )
+            "Installa rsync 3.x con Homebrew: brew install rsync"))
     m = _RSYNC_VER_RE.search(out)
     if not m:
-        raise RsyncDlError(f"Output di 'rsync --version' non riconosciuto: {first!r}")
+        raise RsyncDlError(_("Output di 'rsync --version' non riconosciuto: {text}", text=repr(first)))
     ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
     if ver < (3, 1, 0):
-        raise RsyncDlError(
-            f"rsync {'.'.join(map(str, ver))} è troppo vecchio: serve 3.1.0 o successivo "
-            "(su macOS: brew install rsync)."
-        )
+        raise RsyncDlError(_(
+            "rsync {ver} è troppo vecchio: serve 3.1.0 o successivo (su macOS: brew install rsync).",
+            ver=".".join(map(str, ver))))
     return ver, first
 
 
@@ -323,15 +322,15 @@ def _windows_candidates() -> list[Backend]:
     pf = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")]
     cw_dirs = [Path(p) / "cwRsync" / "bin" for p in pf if p]
     cw_dirs += [Path("C:/cwrsync/bin"), Path("C:/cwRsync/bin")]
-    # Chocolatey installa cwRsync qui
     choco = os.environ.get("ChocolateyInstall", "C:/ProgramData/chocolatey")
-    cw_dirs += [Path(choco) / "lib" / "rsync" / "tools" / "bin"]
+    cw_dirs += [Path(choco) / "lib" / "rsync" / "tools" / "bin"]  # choco install rsync
     home = os.environ.get("USERPROFILE") or str(Path.home())
+    path_env = os.environ.get("PATH", "")
     for d in cw_dirs:
         if (d / "rsync.exe").is_file() and (d / "ssh.exe").is_file():
             cands.append(Backend(
                 "cwrsync", [str(d / "rsync.exe")], [str(d / "ssh.exe")],
-                env={"PATH": str(d) + os.pathsep + os.environ.get("PATH", ""), "HOME": home},
+                env={"PATH": str(d) + os.pathsep + path_env, "HOME": home},
                 label=f"cwRsync ({d})",
             ))
     for root in ("C:/msys64", "C:/tools/msys64", os.environ.get("MSYS2_ROOT", "")):
@@ -341,8 +340,7 @@ def _windows_candidates() -> list[Backend]:
         if (d / "rsync.exe").is_file() and (d / "ssh.exe").is_file():
             cands.append(Backend(
                 "msys2", [str(d / "rsync.exe")], [str(d / "ssh.exe")],
-                env={"PATH": str(d) + os.pathsep + os.environ.get("PATH", ""),
-                     "MSYS2_ARG_CONV_EXCL": "*", "MSYS_NO_PATHCONV": "1"},
+                env={"PATH": str(d) + os.pathsep + path_env, "MSYS2_ARG_CONV_EXCL": "*", "MSYS_NO_PATHCONV": "1"},
                 label=f"MSYS2 ({d})",
             ))
     wsl = shutil.which("wsl.exe") or shutil.which("wsl")
@@ -351,13 +349,12 @@ def _windows_candidates() -> list[Backend]:
     path_rsync = shutil.which("rsync.exe") or shutil.which("rsync")
     if path_rsync:
         d = Path(path_rsync).parent
-        kind = "cwrsync" if (d / "cygwin1.dll").exists() else "msys2" if (d / "msys-2.0.dll").exists() else "cwrsync"
+        kind = "msys2" if (d / "msys-2.0.dll").exists() else "cwrsync"
         ssh = d / "ssh.exe"
         cands.append(Backend(
             kind, [path_rsync], [str(ssh) if ssh.is_file() else "ssh"],
-            env={"PATH": str(d) + os.pathsep + os.environ.get("PATH", ""), "HOME": home,
-                 "MSYS2_ARG_CONV_EXCL": "*"},
-            label=f"rsync nel PATH ({d})",
+            env={"PATH": str(d) + os.pathsep + path_env, "HOME": home, "MSYS2_ARG_CONV_EXCL": "*"},
+            label=f"PATH ({d})",
         ))
     return cands
 
@@ -381,24 +378,25 @@ def _posix_candidates() -> list[Backend]:
     return cands
 
 
+def _split_cmd(value: str) -> list[str]:
+    """Un percorso esistente si usa così com'è (anche con spazi); altrimenti è un comando con argomenti."""
+    if os.path.exists(value):
+        return [value]
+    return shlex.split(value, posix=not IS_WINDOWS)
+
+
 def detect_backends(custom_rsync: str = "", custom_ssh: str = "", kind: str = "") -> list[Backend]:
     """Backend utilizzabili (rsync verificato), il primo è il consigliato."""
     if custom_rsync:
         k = kind or ("cwrsync" if IS_WINDOWS else "native")
-        # Un percorso esistente si usa così com'è (anche con spazi); altrimenti è un comando
-        # con argomenti, es. "wsl.exe -e rsync".
-        if os.path.exists(custom_rsync):
-            rsync_argv = [custom_rsync]
-        else:
-            rsync_argv = shlex.split(custom_rsync, posix=not IS_WINDOWS)
-        ssh_argv = [custom_ssh] if custom_ssh and os.path.exists(custom_ssh) else (
-            shlex.split(custom_ssh, posix=not IS_WINDOWS) if custom_ssh else ["ssh"])
-        cands = [Backend(k, rsync_argv, ssh_argv, label=f"personalizzato ({custom_rsync})")]
+        b = Backend(k, _split_cmd(custom_rsync), _split_cmd(custom_ssh) if custom_ssh else ["ssh"],
+                    label=f"custom ({custom_rsync})")
         if k in ("cwrsync", "msys2"):
-            d = str(Path(cands[0].rsync_argv[0]).parent)
-            cands[0].env = {"PATH": d + os.pathsep + os.environ.get("PATH", ""),
-                            "HOME": os.environ.get("USERPROFILE") or str(Path.home()),
-                            "MSYS2_ARG_CONV_EXCL": "*"}
+            d = str(Path(b.rsync_argv[0]).parent)
+            b.env = {"PATH": d + os.pathsep + os.environ.get("PATH", ""),
+                     "HOME": os.environ.get("USERPROFILE") or str(Path.home()),
+                     "MSYS2_ARG_CONV_EXCL": "*"}
+        cands = [b]
     else:
         cands = _windows_candidates() if IS_WINDOWS else _posix_candidates()
     ok: list[Backend] = []
@@ -413,19 +411,19 @@ def detect_backends(custom_rsync: str = "", custom_ssh: str = "", kind: str = ""
 
 def backend_help() -> str:
     if IS_WINDOWS:
-        return ("Nessun rsync utilizzabile trovato. Su Windows installa UNA di queste opzioni:\n"
-                " - cwRsync (consigliato, include ssh.exe): https://www.itefix.net/cwrsync\n"
-                "   oppure: choco install rsync\n"
-                " - MSYS2: pacman -S rsync openssh\n"
-                " - WSL: wsl --install, poi nella distro: sudo apt install rsync openssh-client")
+        return _("Nessun rsync utilizzabile trovato. Su Windows installa UNA di queste opzioni:\n"
+                 " - cwRsync (consigliato, include ssh.exe): https://www.itefix.net/cwrsync\n"
+                 "   oppure: choco install rsync\n"
+                 " - MSYS2: pacman -S rsync openssh\n"
+                 " - WSL: wsl --install, poi nella distro: sudo apt install rsync openssh-client")
     if IS_MACOS:
-        return "Nessun rsync 3.x trovato. Installa con Homebrew: brew install rsync"
-    return ("Nessun rsync trovato. Installa con il gestore pacchetti della tua distro, es.:\n"
-            " Debian/Ubuntu: sudo apt install rsync openssh-client\n"
-            " Fedora/RHEL: sudo dnf install rsync openssh-clients\n"
-            " Arch: sudo pacman -S rsync openssh\n"
-            " openSUSE: sudo zypper install rsync openssh-clients\n"
-            " Alpine: sudo apk add rsync openssh-client")
+        return _("Nessun rsync 3.x trovato. Installa con Homebrew: brew install rsync")
+    return _("Nessun rsync trovato. Installa con il gestore pacchetti della tua distro, es.:\n"
+             " Debian/Ubuntu: sudo apt install rsync openssh-client\n"
+             " Fedora/RHEL: sudo dnf install rsync openssh-clients\n"
+             " Arch: sudo pacman -S rsync openssh\n"
+             " openSUSE: sudo zypper install rsync openssh-clients\n"
+             " Alpine: sudo apk add rsync openssh-client")
 
 
 # --------------------------------------------------------------------------- #
@@ -472,16 +470,17 @@ class Profile:
         return f"{self.user.strip()}@{host}" if self.user.strip() else host
 
     def validate(self) -> None:
-        if not self.host.strip():
-            raise RsyncDlError("Inserisci l'host (nome o indirizzo IP della VM).")
-        if any(c.isspace() for c in self.host.strip()) or self.host.strip().startswith("-"):
-            raise RsyncDlError("Host non valido.")
+        host = self.host.strip()
+        if not host:
+            raise RsyncDlError(_("Inserisci l'host (nome o indirizzo IP della VM)."))
+        if any(c.isspace() for c in host) or host.startswith("-"):
+            raise RsyncDlError(_("Host non valido."))
         if self.user.strip().startswith("-") or any(c.isspace() for c in self.user.strip()):
-            raise RsyncDlError("Nome utente non valido.")
+            raise RsyncDlError(_("Nome utente non valido."))
         if not (0 < int(self.port) < 65536):
-            raise RsyncDlError("Porta non valida (1-65535).")
+            raise RsyncDlError(_("Porta non valida (1-65535)."))
         if self.identity and not Path(self.identity).expanduser().is_file():
-            raise RsyncDlError(f"La chiave privata non esiste: {self.identity}")
+            raise RsyncDlError(_("La chiave privata non esiste: {path}", path=self.identity))
 
 
 @dataclass
@@ -529,7 +528,7 @@ _BWLIMIT_RE = re.compile(r"^\d+(\.\d+)?[KkMmGg]?$")
 def check_bwlimit(v: str) -> str:
     v = (v or "").strip()
     if v and not _BWLIMIT_RE.match(v):
-        raise RsyncDlError("Limite di banda non valido: usa un numero in KiB/s o con suffisso K/M/G (es. 20M).")
+        raise RsyncDlError(_("Limite di banda non valido: usa un numero in KiB/s o con suffisso K/M/G (es. 20M)."))
     return v
 
 
@@ -542,14 +541,9 @@ def _rsh_quote(arg: str) -> str:
         return arg
     if "'" in arg:
         if '"' in arg or "\\" in arg:
-            raise RsyncDlError(f"Valore non supportato nelle opzioni ssh (apici misti): {arg}")
+            raise RsyncDlError(_("Valore non supportato nelle opzioni ssh (apici misti): {value}", value=arg))
         return f'"{arg}"'
     return f"'{arg}'"
-
-
-def remote_quote(arg: str) -> str:
-    """Quoting per un comando eseguito dalla shell POSIX remota."""
-    return shlex.quote(arg)
 
 
 class SshContext:
@@ -559,16 +553,15 @@ class SshContext:
         profile.validate()
         self.profile = profile
         self.backend = backend
-        self._tmp = tempfile.mkdtemp(prefix="rsdl-", dir="/tmp" if os.path.isdir("/tmp") and not IS_WINDOWS else None)
+        tmp_base = "/tmp" if os.path.isdir("/tmp") and not IS_WINDOWS else None  # socket corti (macOS)
+        self._tmp = tempfile.mkdtemp(prefix="rsdl-", dir=tmp_base)
         self._askpass: str | None = None
-        self._lock = threading.Lock()
         if profile.password and backend.supports_password:
             self._askpass = os.path.join(self._tmp, "askpass.sh")
             with open(self._askpass, "w", encoding="utf-8") as fh:
                 fh.write('#!/bin/sh\nprintf "%s\\n" "$RSYNCDL_SSH_PASS"\n')
             os.chmod(self._askpass, 0o700)
 
-    # -- argomenti ssh ----------------------------------------------------- #
     def _ssh_opts(self, mux: bool) -> list[str]:
         p = self.profile
         opts = [
@@ -622,17 +615,17 @@ class SshContext:
     def remote(self, path: str) -> str:
         return f"{self.profile.userhost}:{path}"
 
-    # -- esecuzione -------------------------------------------------------- #
     def run(self, argv: list[str], timeout: float | None = 60) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
                 argv, capture_output=True, timeout=timeout, env=self.env(),
                 stdin=subprocess.DEVNULL, creationflags=_popen_flags(),
             )
-        except FileNotFoundError:
-            raise RsyncDlError(f"Programma non trovato: {argv[0]}") from None
+        except (FileNotFoundError, PermissionError):
+            raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
         except subprocess.TimeoutExpired:
-            raise RsyncDlError(f"Nessuna risposta entro {timeout:.0f} s: {self.profile.host}") from None
+            raise RsyncDlError(_("Nessuna risposta entro {secs} s: {host}",
+                                 secs=int(timeout or 0), host=self.profile.host)) from None
 
     def run_remote(self, cmd: str, timeout: float | None = 60) -> subprocess.CompletedProcess:
         return self.run(self.ssh_argv(cmd), timeout=timeout)
@@ -655,30 +648,29 @@ def explain_ssh_error(stderr: str, rc: int) -> str:
     low = s.lower()
     hints = []
     if "permission denied" in low and ("publickey" in low or "password" in low):
-        hints.append("Autenticazione rifiutata: controlla utente, chiave privata o password.")
+        hints.append(_("Autenticazione rifiutata: controlla utente, chiave privata o password."))
     if "host key verification failed" in low or "remote host identification has changed" in low:
-        hints.append("La chiave dell'host è cambiata rispetto a known_hosts (VM reinstallata?). "
-                     "Verifica e poi rimuovi la vecchia voce con: ssh-keygen -R <host>")
+        hints.append(_("La chiave dell'host è cambiata rispetto a known_hosts (VM reinstallata?). "
+                       "Verifica e poi rimuovi la vecchia voce con: ssh-keygen -R <host>"))
     if "could not resolve hostname" in low:
-        hints.append("Nome host non risolto: prova con l'indirizzo IP.")
+        hints.append(_("Nome host non risolto: prova con l'indirizzo IP."))
     if "connection refused" in low:
-        hints.append("Connessione rifiutata: SSH non è attivo sulla VM o la porta è sbagliata.")
+        hints.append(_("Connessione rifiutata: SSH non è attivo sulla VM o la porta è sbagliata."))
     if "timed out" in low or "no route to host" in low:
-        hints.append("Host irraggiungibile: rete, firewall o VM spenta.")
-    if "a password is required" in low or "sudo: a terminal is required" in low or "no tty present" in low:
-        hints.append("sudo chiede la password: aggiungi sulla VM una regola NOPASSWD per rsync "
-                     "(vedi README) oppure collegati come un utente che può leggere i file.")
+        hints.append(_("Host irraggiungibile: rete, firewall o VM spenta."))
+    if "a password is required" in low or "a terminal is required" in low or "no tty present" in low:
+        hints.append(_("sudo chiede la password: aggiungi sulla VM una regola NOPASSWD per rsync "
+                       "(vedi README) oppure collegati come un utente che può leggere i file."))
     if "command not found" in low or rc == 127:
-        hints.append("rsync non è installato sulla VM: installalo (es. sudo apt install rsync).")
+        hints.append(_("rsync non è installato sulla VM: installalo (es. sudo apt install rsync)."))
     if "unprotected private key" in low or "bad permissions" in low:
-        hints.append("Permessi della chiave privata troppo larghi: su Linux/macOS chmod 600; "
-                     "con WSL/cwRsync copia la chiave nella home dell'ambiente.")
-    msg = RSYNC_EXIT.get(rc, f"codice di uscita {rc}")
-    out = f"{msg}."
+        hints.append(_("Permessi della chiave privata troppo larghi: su Linux/macOS chmod 600; "
+                       "con WSL/cwRsync copia la chiave nella home dell'ambiente."))
+    out = exit_text(rc) + "."
     if hints:
         out += "\n" + "\n".join(hints)
     if s:
-        out += "\n\nDettagli:\n" + "\n".join(s.splitlines()[-8:])
+        out += "\n\n" + _("Dettagli:") + "\n" + "\n".join(s.splitlines()[-8:])
     return out
 
 
@@ -692,14 +684,13 @@ class ConnectionInfo:
 def test_connection(ctx: SshContext) -> ConnectionInfo:
     """Verifica ssh, rsync remoto e (se richiesto) sudo. Solleva RsyncDlError con spiegazione."""
     cp = ctx.run_remote('printf "%s\\n" "$HOME"; command -v rsync || echo __NORSYNC__', timeout=45)
-    err = _decode(cp.stderr)
     if cp.returncode != 0:
-        raise RsyncDlError("Connessione SSH non riuscita: " + explain_ssh_error(err, cp.returncode))
+        raise RsyncDlError(_("Connessione SSH non riuscita: ") + explain_ssh_error(_decode(cp.stderr), cp.returncode))
     lines = _decode(cp.stdout).splitlines()
     info = ConnectionInfo(home=lines[0].strip() if lines else "")
     if "__NORSYNC__" in lines:
-        raise RsyncDlError("Connessione riuscita, ma rsync non è installato sulla VM.\n"
-                           "Installalo sulla VM, es.: sudo apt install rsync  (oppure dnf/zypper/apk)")
+        raise RsyncDlError(_("Connessione riuscita, ma rsync non è installato sulla VM.\n"
+                             "Installalo sulla VM, es.: sudo apt install rsync  (oppure dnf/zypper/apk)"))
     if ctx.profile.use_sudo:
         cmd = (ctx.profile.sudo_rsync.strip() or "sudo -n rsync") + " --version"
     else:
@@ -709,9 +700,9 @@ def test_connection(ctx: SshContext) -> ConnectionInfo:
     if cp.returncode != 0:
         if ctx.profile.use_sudo:
             info.sudo_ok = False
-            raise RsyncDlError("SSH funziona ma 'sudo rsync' non parte senza password.\n"
+            raise RsyncDlError(_("SSH funziona ma 'sudo rsync' non parte senza password.") + "\n"
                                + explain_ssh_error(_decode(cp.stderr), cp.returncode))
-        raise RsyncDlError("rsync remoto non risponde: " + explain_ssh_error(_decode(cp.stderr), cp.returncode))
+        raise RsyncDlError(_("rsync remoto non risponde: ") + explain_ssh_error(_decode(cp.stderr), cp.returncode))
     info.sudo_ok = True if ctx.profile.use_sudo else None
     info.remote_rsync = out.splitlines()[0].strip() if out else "?"
     return info
@@ -781,11 +772,12 @@ def list_dir(ctx: SshContext, path: str, timeout: float = 120) -> list[RemoteEnt
     if cp.returncode not in (0, 24):
         err = _decode(cp.stderr)
         if "Permission denied" in err and not ctx.profile.use_sudo:
-            raise RsyncDlError(f"Permesso negato su {path}. I dati di Nextcloud appartengono di solito a "
-                               "www-data: attiva 'Usa sudo' nel profilo.\n\n" + err.strip()[-600:])
+            raise RsyncDlError(_("Permesso negato su {path}. I dati di Nextcloud appartengono di solito a "
+                                 "www-data: attiva 'Usa sudo' nel profilo.", path=path)
+                               + "\n\n" + _("Dettagli:") + "\n" + err.strip()[-600:])
         if "No such file or directory" in err:
-            raise RsyncDlError(f"La cartella remota non esiste: {path}")
-        raise RsyncDlError(f"Impossibile elencare {path}: " + explain_ssh_error(err, cp.returncode))
+            raise RsyncDlError(_("La cartella remota non esiste: {path}", path=path))
+        raise RsyncDlError(_("Impossibile elencare {path}: ", path=path) + explain_ssh_error(err, cp.returncode))
     out: list[RemoteEntry] = []
     for line in _decode(cp.stdout).splitlines():
         parsed = parse_list_line(line)
@@ -819,8 +811,8 @@ def scan_tree(ctx: SshContext, path: str, filter_args: Sequence[str] = (),
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                 env=ctx.env(), creationflags=_popen_flags())
-    except FileNotFoundError:
-        raise RsyncDlError(f"Programma non trovato: {argv[0]}") from None
+    except (FileNotFoundError, PermissionError):
+        raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
     err_chunks: list[bytes] = []
     t = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)  # type: ignore[union-attr]
     t.start()
@@ -852,7 +844,8 @@ def scan_tree(ctx: SshContext, path: str, filter_args: Sequence[str] = (),
     rc = proc.wait()
     t.join(timeout=5)
     if not res.cancelled and rc not in (0, 24):
-        raise RsyncDlError(f"Scansione di {path} fallita: " + explain_ssh_error(_decode(b"".join(err_chunks)), rc))
+        raise RsyncDlError(_("Scansione di {path} fallita: ", path=path)
+                           + explain_ssh_error(_decode(b"".join(err_chunks)), rc))
     if on_progress:
         on_progress(res)
     return res
@@ -896,37 +889,39 @@ def nc_discover(ctx: SshContext, hint: str = "") -> NextcloudInfo:
     if not datadir:
         for cfg in NC_CONFIG_CANDIDATES:
             data = fetch_remote_file(ctx, cfg)
-            if data:
-                m = _NC_DATADIR_RE.search(_decode(data))
-                info.config_path = cfg
-                if m:
-                    datadir = m.group(1).rstrip("/")
-                    info.notes.append(f"Data directory letta da {cfg}")
-                    if "'encryption_enabled'" in _decode(data) or '"encryption_enabled"' in _decode(data):
-                        info.encryption_suspected = True
-                else:
-                    # data directory predefinita: accanto a config/
-                    datadir = posixpath.join(posixpath.dirname(posixpath.dirname(cfg)), "data")
-                    info.notes.append(f"config.php trovato in {cfg} senza datadirectory: uso {datadir}")
-                break
+            if not data:
+                continue
+            text = _decode(data)
+            m = _NC_DATADIR_RE.search(text)
+            info.config_path = cfg
+            if m:
+                datadir = m.group(1).rstrip("/")
+                info.notes.append(_("Data directory letta da {path}", path=cfg))
+            else:
+                # data directory predefinita: accanto a config/
+                datadir = posixpath.join(posixpath.dirname(posixpath.dirname(cfg)), "data")
+                info.notes.append(_("config.php trovato in {cfg} senza datadirectory: uso {data}",
+                                    cfg=cfg, data=datadir))
+            if re.search(r"""['"]encryption_enabled['"]""", text):
+                info.encryption_suspected = True
+            break
     candidates = [datadir] if datadir else list(NC_DATADIR_CANDIDATES)
     for cand in candidates:
         try:
             entries = list_dir(ctx, cand, timeout=60)
         except RsyncDlError as exc:
             if datadir:
-                raise RsyncDlError(f"Data directory {cand} non leggibile: {exc}") from None
+                raise RsyncDlError(_("Data directory {path} non leggibile: {err}", path=cand, err=exc)) from None
             continue
         names = {e.name for e in entries}
         if ".ocdata" in names or any(n.startswith("appdata_") for n in names):
             info.datadir = cand
             break
     if not info.datadir:
-        raise RsyncDlError("Data directory di Nextcloud non trovata. Indicala a mano (vedi "
-                           "'datadirectory' in config/config.php). Se è un'installazione Docker o "
-                           "Snap, cerca il volume dei dati sull'host.")
-    entries = list_dir(ctx, info.datadir)
-    for e in entries:
+        raise RsyncDlError(_("Data directory di Nextcloud non trovata. Indicala a mano (vedi "
+                             "'datadirectory' in config/config.php). Se è un'installazione Docker o "
+                             "Snap, cerca il volume dei dati sull'host."))
+    for e in list_dir(ctx, info.datadir):
         if not e.is_dir:
             continue
         if e.name == "__groupfolders":
@@ -948,24 +943,33 @@ def nc_discover(ctx: SshContext, hint: str = "") -> NextcloudInfo:
             checked.append(u)
     info.users = checked + info.users[200:]
     if info.encryption_suspected:
-        info.notes.append("ATTENZIONE: sembra attiva la cifratura lato server. I file nella data directory "
-                          "sono cifrati: prima di copiarli decifra con 'occ encryption:decrypt-all' "
-                          "(serve spazio libero) oppure scaricali dal client Nextcloud.")
-    info.notes.append("I file su storage esterni (SMB, S3...) non sono nella data directory.")
+        info.notes.append(_("ATTENZIONE: sembra attiva la cifratura lato server. I file nella data directory "
+                            "sono cifrati: prima di copiarli decifra con 'occ encryption:decrypt-all' "
+                            "(serve spazio libero) oppure scaricali dal client Nextcloud."))
+    info.notes.append(_("I file su storage esterni (SMB, S3...) non sono nella data directory."))
     return info
 
 
 def nc_maintenance(ctx: SshContext, on: bool) -> str:
     occ = ctx.profile.nc_occ.strip()
     if not occ:
-        raise RsyncDlError("Imposta nel profilo il comando occ, es.:\n"
-                           "sudo -n -u www-data php /var/www/nextcloud/occ\n"
-                           "(Docker: docker exec -u www-data nextcloud php occ ; Snap: sudo -n nextcloud.occ)")
+        raise RsyncDlError(_("Imposta il comando occ, es.:\n"
+                             "sudo -n -u www-data php /var/www/nextcloud/occ\n"
+                             "(Docker: docker exec -u www-data nextcloud php occ ; Snap: sudo -n nextcloud.occ)"))
     cp = ctx.run_remote(f"{occ} maintenance:mode {'--on' if on else '--off'}", timeout=120)
     out = (_decode(cp.stdout) + _decode(cp.stderr)).strip()
     if cp.returncode != 0:
-        raise RsyncDlError("Comando occ fallito: " + explain_ssh_error(out, cp.returncode))
+        raise RsyncDlError(_("Comando occ fallito: ") + explain_ssh_error(out, cp.returncode))
     return out
+
+
+def _nc_patterns(opts: TransferOptions) -> list[str]:
+    patterns = list(NC_EXCLUDES_BASE)
+    if opts.nc_skip_trash:
+        patterns += NC_EXCLUDES_TRASH
+    if opts.nc_skip_versions:
+        patterns += NC_EXCLUDES_VERSIONS
+    return patterns
 
 
 def nc_excludes_for(source: str, datadir: str, opts: TransferOptions, contents: bool = False) -> list[str]:
@@ -983,16 +987,9 @@ def nc_excludes_for(source: str, datadir: str, opts: TransferOptions, contents: 
         return []
     rel = "" if source == datadir else source[len(datadir) + 1:]
     rel_parts = rel.split("/") if rel else []
-    patterns = list(NC_EXCLUDES_BASE)
-    if opts.nc_skip_trash:
-        patterns += NC_EXCLUDES_TRASH
-    if opts.nc_skip_versions:
-        patterns += NC_EXCLUDES_VERSIONS
     rules: list[str] = []
     prefix = "/" if contents else "/" + posixpath.basename(source) + "/"
-    if not contents and source == datadir and source == "":
-        prefix = "/"
-    for pat in patterns:
+    for pat in _nc_patterns(opts):
         is_dir = pat.endswith("/")
         parts = pat.strip("/").split("/")
         if len(parts) <= len(rel_parts):
@@ -1013,12 +1010,7 @@ def nc_is_excluded(path: str, datadir: str, opts: TransferOptions) -> bool:
     if not path.startswith(datadir + "/"):
         return False
     parts_r = path[len(datadir) + 1:].split("/")
-    patterns = list(NC_EXCLUDES_BASE)
-    if opts.nc_skip_trash:
-        patterns += NC_EXCLUDES_TRASH
-    if opts.nc_skip_versions:
-        patterns += NC_EXCLUDES_VERSIONS
-    for pat in patterns:
+    for pat in _nc_patterns(opts):
         parts = pat.strip("/").split("/")
         if len(parts) == len(parts_r) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts_r, parts)):
             return True
@@ -1060,7 +1052,7 @@ def parse_progress(line: str) -> Progress | None:
 
 @dataclass
 class JobResult:
-    status: str          # done | warning | failed | cancelled
+    status: str          # done | warning | failed | cancelled | paused
     rc: int
     message: str
     attempts: int
@@ -1096,7 +1088,7 @@ class TransferJob:
             TransferJob._ids += 1
             self.id = TransferJob._ids
         if not sources:
-            raise RsyncDlError("Nessuna sorgente selezionata.")
+            raise RsyncDlError(_("Nessuna sorgente selezionata."))
         self.sources = [norm_remote_dir(s) for s in sources]
         self.dest_dir = str(dest_dir)
         self.contents = contents            # True = copia il contenuto (sorgente con / finale)
@@ -1106,19 +1098,17 @@ class TransferJob:
         self.status = "queued"
         self.progress = Progress()
         self.result: JobResult | None = None
+        self.verified = False
         self._proc: subprocess.Popen | None = None
         self._stop = threading.Event()
         self._pause = False
 
-    # -- costruzione del comando -------------------------------------------- #
     def build_argv(self, ctx: SshContext, opts: TransferOptions, log_file: str | None = None,
                    verify: bool = False) -> list[str]:
         b = ctx.backend
         argv = ctx.rsync_base()
-        if opts.preserve:
-            argv.append("-a")
-        else:
-            argv += ["-rlt"]  # ricorsivo, link simbolici, date: i permessi seguono l'umask locale
+        # -rlt: ricorsivo, link simbolici, date; i permessi seguono l'umask locale
+        argv += ["-a"] if opts.preserve else ["-rlt"]
         if opts.acls_xattrs:
             argv += ["-A", "-X"]
         argv += ["-8", "--outbuf=L"]
@@ -1146,8 +1136,7 @@ class TransferJob:
                 argv.append(f"--log-file={b.local_path(log_file)}")
         if opts.timeout:
             argv.append(f"--timeout={int(opts.timeout)}")
-        for rule in self.extra_filters:
-            argv.append(rule)
+        argv += self.extra_filters
         datadir = ctx.profile.nc_datadir
         seen = set()
         for src in self.sources:
@@ -1155,21 +1144,16 @@ class TransferJob:
                 if rule not in seen:
                     seen.add(rule)
                     argv.append(f"--exclude={rule}")
-        for pat in opts.excludes:
-            if pat.strip():
-                argv.append(f"--exclude={pat.strip()}")
+        argv += [f"--exclude={pat.strip()}" for pat in opts.excludes if pat.strip()]
         if opts.extra_args.strip():
             argv += shlex.split(opts.extra_args)
         argv.append("--")
         for i, src in enumerate(self.sources):
-            s = src.rstrip("/") + ("/" if self.contents else "")
-            if s == "":
-                s = "/"
+            s = (src.rstrip("/") + ("/" if self.contents else "")) or "/"
             argv.append(ctx.remote(s) if i == 0 else ":" + s)
         argv.append(b.local_path(self.dest_dir).rstrip("/") + "/")
         return argv
 
-    # -- controllo ---------------------------------------------------------- #
     def stop(self, pause: bool = False) -> None:
         self._pause = pause
         self._stop.set()
@@ -1182,8 +1166,8 @@ class TransferJob:
         self._pause = False
         self.status = "queued"
         self.result = None
+        self.verified = False
 
-    # -- esecuzione ---------------------------------------------------------- #
     def _run_once(self, argv: list[str], ctx: SshContext,
                   on_progress: Callable[[TransferJob], None], on_line: Callable[[TransferJob, str], None]) -> int:
         try:
@@ -1191,8 +1175,8 @@ class TransferJob:
                 argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 env=ctx.env(), bufsize=0, creationflags=_popen_flags(),
             )
-        except FileNotFoundError:
-            raise RsyncDlError(f"Programma non trovato: {argv[0]}") from None
+        except (FileNotFoundError, PermissionError):
+            raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
         proc = self._proc
         assert proc.stdout is not None
         buf = b""
@@ -1237,7 +1221,8 @@ class TransferJob:
             os.makedirs(self.dest_dir, exist_ok=True)
         except OSError as exc:
             self.status = "failed"
-            self.result = JobResult("failed", -1, f"Impossibile creare {self.dest_dir}: {exc}", 0, 0.0)
+            self.result = JobResult("failed", -1, _("Impossibile creare {path}: {err}",
+                                                    path=self.dest_dir, err=exc), 0, 0.0)
             on_status(self)
             return self.result
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1246,7 +1231,6 @@ class TransferJob:
         argv = self.build_argv(ctx, opts, log_file=log_file)
         on_line(self, "$ " + " ".join(shlex.quote(a) for a in argv))
         attempts = 0
-        rc = -1
         retried_once = False
         wait = opts.retry_wait
         while True:
@@ -1256,31 +1240,32 @@ class TransferJob:
             rc = self._run_once(argv, ctx, on_progress, on_line)
             if self._stop.is_set():
                 self.status = "paused" if self._pause else "cancelled"
-                msg = "In pausa: riprendendo, rsync continua dai file parziali." if self._pause else "Annullato."
+                msg = (_("In pausa: riprendendo, rsync continua dai file parziali.") if self._pause
+                       else _("Annullato."))
                 self.result = JobResult(self.status, rc, msg, attempts, time.monotonic() - t0, log_file)
                 on_status(self)
                 return self.result
             if rc == 0:
-                status, msg = "done", "Completato" + (" (prova, nessun file scritto)" if opts.dry_run else "")
+                status = "done"
+                msg = _("Completato") + (_(" (prova, nessun file scritto)") if opts.dry_run else "")
                 break
             if rc in WARNING_EXIT:
-                status, msg = "warning", "Completato con avvisi: " + RSYNC_EXIT[rc]
+                status, msg = "warning", _("Completato con avvisi: ") + exit_text(rc)
                 break
             retry = rc in RETRYABLE_EXIT or (rc in RETRY_ONCE_EXIT and not retried_once)
             if rc in RETRY_ONCE_EXIT:
                 retried_once = True
             if not retry or attempts > opts.retries:
                 status = "warning" if rc == 23 else "failed"
-                msg = f"Errore rsync {rc}: {RSYNC_EXIT.get(rc, 'sconosciuto')}"
+                msg = _("Errore rsync {rc}: {text}", rc=rc, text=exit_text(rc))
                 if rc == 23:
-                    msg += " - controlla nel log i file non letti"
+                    msg += _(" - controlla nel log i file non letti")
                 break
             self.status = "retrying"
             on_status(self)
-            on_line(self, f"!! rsync uscito con {rc} ({RSYNC_EXIT.get(rc, '?')}). "
-                          f"Nuovo tentativo {attempts}/{opts.retries} tra {wait} s...")
-            if self._stop.wait(wait):
-                continue  # gestito all'inizio del ciclo successivo come annullamento
+            on_line(self, "!! " + _("rsync uscito con {rc} ({text}). Nuovo tentativo {n}/{tot} tra {secs} s...",
+                                    rc=rc, text=exit_text(rc), n=attempts, tot=opts.retries, secs=wait))
+            self._stop.wait(wait)  # un'eventuale pausa/annullamento si gestisce al giro successivo
             wait = min(wait * 2, 300)
         self.status = status
         self.result = JobResult(status, rc, msg, attempts, time.monotonic() - t0, log_file)
@@ -1293,14 +1278,12 @@ class TransferJob:
         argv = self.build_argv(ctx, opts, verify=True)
         cp = ctx.run(argv, timeout=None)
         if cp.returncode not in (0, 24):
-            raise RsyncDlError("Verifica fallita: " + explain_ssh_error(_decode(cp.stderr), cp.returncode))
-        diffs = []
-        for line in _decode(cp.stdout).splitlines():
-            # ">f" = file da trasferire (diverso o mancante); ignora le sole date delle cartelle
-            if line.startswith((">f", "cL")):
-                diffs.append(line)
+            raise RsyncDlError(_("Verifica fallita: ") + explain_ssh_error(_decode(cp.stderr), cp.returncode))
+        # ">f" = file da trasferire (diverso o mancante); "cL" = link mancante
+        diffs = [line for line in _decode(cp.stdout).splitlines() if line.startswith((">f", "cL"))]
         for d in diffs[:50]:
             on_line(self, "≠ " + d)
+        self.verified = True
         return len(diffs), diffs[:50]
 
 
@@ -1313,20 +1296,19 @@ def split_job(ctx: SshContext, source: str, dest_dir: str, scan: ScanResult | No
     """
     source = norm_remote_dir(source).rstrip("/") or "/"
     entries = list_dir(ctx, source)
+    if opts is not None:
+        # i figli esclusi dal preset (es. alice/cache) non diventano lavori a sé
+        entries = [e for e in entries if not nc_is_excluded(e.path, ctx.profile.nc_datadir, opts)]
     base = posixpath.basename(source) or "root"
     target = os.path.join(dest_dir, base)
     sizes = scan.per_child if scan else {}
-    jobs: list[TransferJob] = []
-    datadir = ctx.profile.nc_datadir
-    if opts is not None:
-        # i figli esclusi dal preset (es. alice/cache) non diventano lavori a sé
-        entries = [e for e in entries if not nc_is_excluded(e.path, datadir, opts)]
-    for e in entries:
-        if e.is_dir:
-            jobs.append(TransferJob([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name)))
+    jobs: list[TransferJob] = [
+        TransferJob([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name))
+        for e in entries if e.is_dir
+    ]
     if any(not e.is_dir for e in entries):
         loose = sum(sizes.get(e.name, e.size) for e in entries if not e.is_dir)
-        jobs.append(TransferJob([source], target, label=f"{base}/ (file sciolti)", contents=True,
+        jobs.append(TransferJob([source], target, label=_("{base}/ (file sciolti)", base=base), contents=True,
                                 extra_filters=["--exclude=/*/"], size_hint=loose))
     if not jobs:
         jobs.append(TransferJob([source], dest_dir, label=base))
@@ -1344,25 +1326,33 @@ def check_free_space(dest_dir: str, needed: int) -> str | None:
     except OSError:
         return None
     if needed > free:
-        return (f"Spazio libero insufficiente in {p}: servono circa {human_size(needed)}, "
-                f"disponibili {human_size(free)} (i file già presenti non vengono riscaricati).")
+        return _("Spazio libero insufficiente in {path}: servono circa {need}, disponibili {free} "
+                 "(i file già presenti non vengono riscaricati).",
+                 path=p, need=human_size(needed), free=human_size(free))
     return None
 
 
 # --------------------------------------------------------------------------- #
 # Configurazione persistente                                                    #
 # --------------------------------------------------------------------------- #
+_CFG_STR_KEYS = ("theme", "language", "last_profile", "last_local_dir", "backend_kind", "custom_rsync", "custom_ssh")
+_CFG_BOOL_KEYS = ("animations", "auto_start", "nc_maintenance_during_queue")
+
+
 @dataclass
 class AppConfig:
     profiles: list[Profile] = field(default_factory=list)
     options: TransferOptions = field(default_factory=TransferOptions)
-    theme: str = "system"           # system | light | medium | dark
+    theme: str = "system"           # system | light | medium | dark | contrast
+    language: str = "auto"          # auto | it | en
     last_profile: str = ""
     last_local_dir: str = ""
     backend_kind: str = ""          # vuoto = automatico
     custom_rsync: str = ""
     custom_ssh: str = ""
     animations: bool = True
+    auto_start: bool = True         # avvia la coda appena si aggiunge un download
+    nc_maintenance_during_queue: bool = False
 
     @staticmethod
     def path() -> Path:
@@ -1385,21 +1375,19 @@ class AppConfig:
         cfg = cls()
         cfg.profiles = [Profile.from_dict(x) for x in data.get("profiles", []) if isinstance(x, dict)]
         cfg.options = TransferOptions.from_dict(data.get("options", {}) or {})
-        for k in ("theme", "last_profile", "last_local_dir", "backend_kind", "custom_rsync", "custom_ssh"):
+        for k in _CFG_STR_KEYS:
             if isinstance(data.get(k), str):
                 setattr(cfg, k, data[k])
-        cfg.animations = bool(data.get("animations", True))
+        for k in _CFG_BOOL_KEYS:
+            if k in data:
+                setattr(cfg, k, bool(data[k]))
         return cfg
 
     def save(self) -> None:
-        data = {
-            "app": APP_NAME, "version": __version__,
-            "profiles": [p.to_dict() for p in self.profiles],
-            "options": self.options.to_dict(),
-            "theme": self.theme, "last_profile": self.last_profile, "last_local_dir": self.last_local_dir,
-            "backend_kind": self.backend_kind, "custom_rsync": self.custom_rsync, "custom_ssh": self.custom_ssh,
-            "animations": self.animations,
-        }
+        data: dict = {"app": APP_NAME, "version": __version__,
+                      "profiles": [p.to_dict() for p in self.profiles], "options": self.options.to_dict()}
+        for k in (*_CFG_STR_KEYS, *_CFG_BOOL_KEYS):
+            data[k] = getattr(self, k)
         atomic_write_text(self.path(), json.dumps(data, indent=2, ensure_ascii=False))
 
     def find_profile(self, name: str) -> Profile | None:
@@ -1418,8 +1406,7 @@ def pick_backend(cfg: AppConfig) -> Backend:
         raise RsyncDlError(backend_help())
     b = backends[0]
     if cfg.custom_ssh and not cfg.custom_rsync:
-        b.ssh_argv = [cfg.custom_ssh] if os.path.exists(cfg.custom_ssh) else shlex.split(
-            cfg.custom_ssh, posix=not IS_WINDOWS)
+        b.ssh_argv = _split_cmd(cfg.custom_ssh)
     return b
 
 

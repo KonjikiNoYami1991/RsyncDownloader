@@ -1,0 +1,2445 @@
+"""Interfaccia grafica di RsyncDownloader (PySide6).
+
+Navigatore a doppio pannello in stile MobaXterm/FileZilla pensato per scaricare: a sinistra la
+VM (remoto), a destra questo computer (locale). Si scarica trascinando da sinistra a destra, con
+il pulsante «Scarica ▶» o con Ctrl+D. Sotto: coda dei trasferimenti, opzioni rsync, strumenti
+Nextcloud e log.
+
+Accessibilità: ogni controllo ha nome e descrizione accessibili, etichette con scorciatoia
+(Alt+lettera), ordine di tabulazione logico, focus sempre visibile, alternative da tastiera al
+trascinamento, annunci per gli screen reader a fine operazione, nessuna informazione affidata
+al solo colore, tema ad alto contrasto, dimensione del testo di sistema rispettata.
+
+Versione e changelog: vedi rsyncdl/core.py.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import posixpath
+import shutil
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable
+
+# Exe senza console: stdout/stderr possono essere None e far crashare qualunque print().
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QByteArray,
+    QEasingCurve,
+    QFileInfo,
+    QLibraryInfo,
+    QLocale,
+    QMimeData,
+    QModelIndex,
+    QObject,
+    QProcess,
+    QPropertyAnimation,
+    QRunnable,
+    QSize,
+    QSortFilterProxyModel,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QTranslator,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAbstractFileIconProvider,
+    QAccessible,
+    QAccessibleAnnouncementEvent,
+    QAction,
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QDrag,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPalette,
+    QStandardItem,
+    QStandardItemModel,
+)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFileSystemModel,
+    QFormLayout,
+    QFrame,
+    QGraphicsOpacityEffect,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionProgressBar,
+    QTableView,
+    QTabWidget,
+    QTextBrowser,
+    QToolButton,
+    QTreeView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import core, i18n, theme
+from .core import (
+    APP_NAME,
+    AppConfig,
+    Profile,
+    RemoteEntry,
+    RsyncDlError,
+    SshContext,
+    TransferJob,
+    TransferOptions,
+    __build_date__,
+    __version__,
+    human_size,
+)
+from .i18n import N_, _
+
+REMOTE_MIME = "application/x-rsyncdl-remote-paths"
+
+
+# --------------------------------------------------------------------------- #
+# Risorse, errori globali, accessibilità                                        #
+# --------------------------------------------------------------------------- #
+def resource_path(name: str) -> str:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cand = Path(base) / "rsyncdl" / "resources" / name
+        if cand.exists():
+            return str(cand)
+    return str(Path(__file__).resolve().parent / "resources" / name)
+
+
+def app_icon() -> QIcon:
+    return QIcon(resource_path("icon.svg"))
+
+
+def _crash_log(text: str) -> str:
+    try:
+        path = core.log_dir() / "crash.log"
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {APP_NAME} {__version__} =====\n{text}\n")
+        return str(path)
+    except OSError:
+        return "-"
+
+
+def install_excepthooks() -> None:
+    def hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            return
+        path = _crash_log("".join(traceback.format_exception(exc_type, exc, tb)))
+        if QApplication.instance() is not None and threading.current_thread() is threading.main_thread():
+            QMessageBox.critical(None, APP_NAME, _("Si è verificato un errore imprevisto. Il programma prova a "
+                                                   "continuare.\n\nDettagli salvati in:\n{path}", path=path))
+
+    def thook(args):
+        _crash_log("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+
+    sys.excepthook = hook
+    threading.excepthook = thook
+
+
+def announce(widget: QObject, text: str) -> None:
+    """Fa leggere un messaggio agli screen reader (Qt 6.8+); altrimenti non fa nulla."""
+    try:
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, text))
+    except (RuntimeError, TypeError):
+        pass
+
+
+def a11y(widget: QWidget, name: str, description: str = "") -> QWidget:
+    widget.setAccessibleName(name)
+    if description:
+        widget.setAccessibleDescription(description)
+        widget.setToolTip(description)
+    return widget
+
+
+_translators: list[QTranslator] = []
+
+
+def install_translator(app: QApplication) -> None:
+    """Testi standard di Qt (pulsanti dei dialoghi, intestazioni del pannello locale) nella lingua attiva."""
+    for tr in _translators:
+        app.removeTranslator(tr)
+    _translators.clear()
+    if i18n.get_language() == "en":
+        return
+    tr = QTranslator(app)
+    qt_dir = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    if tr.load(QLocale(QLocale.Language.Italian), "qtbase", "_", qt_dir):
+        app.installTranslator(tr)
+        _translators.append(tr)
+
+
+def set_windows_app_id() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{APP_NAME}.App.{__version__}")
+        except (AttributeError, OSError):
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Lavori in background                                                          #
+# --------------------------------------------------------------------------- #
+class TaskSignals(QObject):
+    done = Signal(object)
+    error = Signal(str)
+
+
+class FnTask(QRunnable):
+    """Esegue fn() in un thread del pool e consegna esito o errore nel thread della GUI."""
+
+    def __init__(self, fn: Callable[[], Any]):
+        super().__init__()
+        self.fn = fn
+        self.signals = TaskSignals()
+        self.setAutoDelete(True)
+
+    def run(self) -> None:
+        try:
+            res = self.fn()
+        except RsyncDlError as exc:
+            self.signals.error.emit(str(exc))
+        except Exception:
+            tb = traceback.format_exc()
+            path = _crash_log(tb)
+            self.signals.error.emit(_("Errore imprevisto: {err}\nDettagli in {path}",
+                                      err=tb.strip().splitlines()[-1], path=path))
+        else:
+            self.signals.done.emit(res)
+
+
+_live_tasks: set[FnTask] = set()
+
+
+def run_bg(fn: Callable[[], Any], on_done: Callable[[Any], None] | None = None,
+           on_error: Callable[[str], None] | None = None, pool: QThreadPool | None = None) -> None:
+    task = FnTask(fn)
+    _live_tasks.add(task)
+
+    def finish_ok(res: Any) -> None:
+        _live_tasks.discard(task)
+        if on_done:
+            on_done(res)
+
+    def finish_err(msg: str) -> None:
+        _live_tasks.discard(task)
+        if on_error:
+            on_error(msg)
+
+    task.signals.done.connect(finish_ok)
+    task.signals.error.connect(finish_err)
+    (pool or QThreadPool.globalInstance()).start(task)
+
+
+# --------------------------------------------------------------------------- #
+# Widget di base                                                                #
+# --------------------------------------------------------------------------- #
+class IconRegistry:
+    """Ricorda quali widget hanno quale icona, per ricolorarle quando cambia il tema."""
+
+    def __init__(self) -> None:
+        self.items: list[tuple[Any, str, str]] = []
+        self.colors: dict[str, str] = theme.PALETTES["light"]
+
+    def set(self, widget: Any, name: str, color_key: str = "text") -> None:
+        self.items = [it for it in self.items if it[0] is not widget]
+        self.items.append((widget, name, color_key))
+        widget.setIcon(theme.icon(name, self.colors[color_key]))
+
+    def get(self, name: str, color_key: str = "text") -> QIcon:
+        return theme.icon(name, self.colors[color_key])
+
+    def recolor(self, colors: dict[str, str]) -> None:
+        self.colors = colors
+        alive = []
+        for widget, name, key in self.items:
+            try:
+                widget.setIcon(theme.icon(name, colors[key]))
+                alive.append((widget, name, key))
+            except RuntimeError:  # widget già distrutto
+                pass
+        self.items = alive
+
+
+ICONS = IconRegistry()
+
+
+def tool_button(icon_name: str, name: str, description: str, slot: Callable[[], None]) -> QToolButton:
+    b = QToolButton()
+    ICONS.set(b, icon_name)
+    b.setIconSize(QSize(20, 20))
+    b.setMinimumSize(36, 36)
+    b.setAutoRaise(True)
+    b.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    a11y(b, name, description)
+    b.clicked.connect(slot)
+    return b
+
+
+def push_button(text: str, description: str, slot: Callable[[], Any], icon_name: str = "",
+                primary: bool = False) -> QPushButton:
+    b = QPushButton(text)
+    if icon_name:
+        ICONS.set(b, icon_name, "accent_text" if primary else "text")
+        b.setIconSize(QSize(18, 18))
+    if primary:
+        b.setObjectName("primary")
+    b.setMinimumHeight(36)
+    a11y(b, text.replace("&", ""), description)
+    b.clicked.connect(lambda _c=False: slot())
+    return b
+
+
+def card(parent_layout: QHBoxLayout | QVBoxLayout | None = None) -> tuple[QFrame, QVBoxLayout]:
+    f = QFrame()
+    f.setObjectName("card")
+    lay = QVBoxLayout(f)
+    lay.setContentsMargins(12, 10, 12, 10)
+    lay.setSpacing(8)
+    if parent_layout is not None:
+        parent_layout.addWidget(f)
+    return f, lay
+
+
+def title_label(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName("title")
+    f = QFont(lab.font())
+    f.setPointSizeF(max(f.pointSizeF(), 9.0) * 1.2)  # relativo al font di sistema: rispetta lo zoom
+    f.setWeight(QFont.Weight.DemiBold)
+    lab.setFont(f)
+    return lab
+
+
+def muted_label(text: str = "") -> QLabel:
+    lab = QLabel(text)
+    lab.setObjectName("muted")
+    lab.setWordWrap(True)
+    return lab
+
+
+class ThemedIconProvider(QAbstractFileIconProvider):
+    """Icone di file e cartelle del pannello locale coerenti con quelle del pannello remoto."""
+
+    def icon(self, arg):  # type: ignore[override]
+        if isinstance(arg, QFileInfo):
+            return ICONS.get("folder", "accent") if arg.isDir() else ICONS.get("file", "muted")
+        if arg == QAbstractFileIconProvider.IconType.Folder:
+            return ICONS.get("folder", "accent")
+        return ICONS.get("file", "muted")
+
+
+# --------------------------------------------------------------------------- #
+# Pannello remoto (a sinistra)                                                  #
+# --------------------------------------------------------------------------- #
+ENTRY_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+class RemoteProxy(QSortFilterProxyModel):
+    """Cartelle sempre prima dei file; la colonna dimensione si ordina per numero."""
+
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        src = self.sourceModel()
+        le = src.index(left.row(), 0).data(ENTRY_ROLE)
+        re_ = src.index(right.row(), 0).data(ENTRY_ROLE)
+        asc = self.sortOrder() == Qt.SortOrder.AscendingOrder
+        if le is not None and re_ is not None and le.is_dir != re_.is_dir:
+            return le.is_dir if asc else re_.is_dir
+        if left.column() == 1 and le is not None and re_ is not None:
+            return le.size < re_.size
+        return str(left.data()).lower() < str(right.data()).lower()
+
+
+class RemoteView(QTreeView):
+    """Albero remoto: trascinare gli elementi sul pannello locale avvia il download."""
+
+    def __init__(self, pane: RemotePane):
+        super().__init__()
+        self.pane = pane
+
+    def startDrag(self, actions) -> None:
+        paths = self.pane.selected_paths()
+        if not paths:
+            return
+        mime = QMimeData()
+        mime.setData(REMOTE_MIME, QByteArray("\n".join(paths).encode("utf-8")))
+        mime.setText("\n".join(paths))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction)
+
+
+class RemotePane(QFrame):
+    navigated = Signal(str)
+    downloadRequested = Signal(list, str)  # percorsi, cartella locale ("" = quella aperta a destra)
+    sizeRequested = Signal(list)
+
+    def __init__(self, win: MainWindow):
+        super().__init__()
+        self.setObjectName("card")
+        self.win = win
+        self.cwd = "/"
+        self.entries: dict[str, RemoteEntry] = {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        self._head_icon = QLabel()
+        self._head_icon.setPixmap(ICONS.get("server", "accent").pixmap(22, 22))
+        head.addWidget(self._head_icon)
+        head.addWidget(title_label(_("Remoto (VM)")))
+        self.badge = QLabel(_("non connesso"))
+        self.badge.setObjectName("badge")
+        head.addWidget(self.badge)
+        head.addStretch(1)
+        self.busy = QProgressBar()
+        self.busy.setRange(0, 0)
+        self.busy.setMaximumWidth(90)
+        self.busy.setMaximumHeight(8)
+        self.busy.setTextVisible(False)
+        a11y(self.busy, _("Caricamento in corso"))
+        self.busy.hide()
+        head.addWidget(self.busy)
+        lay.addLayout(head)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        self.btn_up = tool_button("up", _("Cartella superiore"), _("Cartella superiore (Backspace)"), self.go_up)
+        self.btn_home = tool_button("home", _("Home remota"), _("Cartella iniziale dell'utente SSH"), self.go_home)
+        self.btn_refresh = tool_button("refresh", _("Aggiorna"), _("Aggiorna l'elenco (F5)"), self.refresh)
+        self.path = QLineEdit()
+        self.path.setPlaceholderText(_("/percorso/sulla/vm"))
+        a11y(self.path, _("Percorso remoto"),
+             _("Percorso remoto: scrivilo e premi Invio (Ctrl+L per arrivarci dalla tastiera)"))
+        self.path.returnPressed.connect(lambda: self.navigate(self.path.text()))
+        self.btn_nc = tool_button("cloud", _("Data directory Nextcloud"),
+                                  _("Vai alla data directory di Nextcloud (rilevala nella scheda Nextcloud)"),
+                                  self.go_nc)
+        for w in (self.btn_up, self.btn_home, self.btn_refresh):
+            bar.addWidget(w)
+        bar.addWidget(self.path, 1)
+        bar.addWidget(self.btn_nc)
+        lay.addLayout(bar)
+
+        self.model = QStandardItemModel(0, 4)
+        self.model.setHorizontalHeaderLabels([_("Nome"), _("Dimensione"), _("Modificato"), _("Permessi")])
+        self.proxy = RemoteProxy()
+        self.proxy.setSourceModel(self.model)
+        self.view = RemoteView(self)
+        self.view.setModel(self.proxy)
+        self.view.setRootIsDecorated(False)
+        self.view.setSortingEnabled(True)
+        self.view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.view.setAlternatingRowColors(True)
+        self.view.setUniformRowHeights(True)
+        self.view.setIconSize(QSize(18, 18))
+        self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.view.setDragEnabled(True)
+        self.view.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.view.activated.connect(self._activated)  # doppio clic o Invio
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._menu)
+        self.view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.view.header().setStretchLastSection(False)
+        a11y(self.view, _("File remoti"),
+             _("Invio o doppio clic per aprire una cartella. Trascina a destra, premi Ctrl+D o "
+               "«Scarica» per scaricare. Menu contestuale: tasto destro o Maiusc+F10."))
+        self.empty = QLabel(_(
+            "<h3>Nessuna VM collegata</h3>"
+            "<p>1. Inserisci host, utente e chiave SSH nella barra in alto<br>"
+            "(oppure apri <b>Gestione siti</b> con Ctrl+S)<br>"
+            "2. Se i file appartengono a <b>www-data</b> (Nextcloud) spunta <b>Usa sudo</b><br>"
+            "3. Premi <b>Connetti</b></p>"
+            "<p>Poi trascina file e cartelle verso destra per scaricarli con rsync.</p>"))
+        self.empty.setObjectName("empty")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setWordWrap(True)
+        self.empty.setTextFormat(Qt.TextFormat.RichText)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.empty)
+        self.stack.addWidget(self.view)
+        lay.addWidget(self.stack, 1)
+        self.info = muted_label()
+        lay.addWidget(self.info)
+        self.set_connected(False)
+
+    def recolor(self) -> None:
+        self._head_icon.setPixmap(ICONS.get("server", "accent").pixmap(22, 22))
+        if self.entries:
+            self._fill(list(self.entries.values()))
+
+    def set_connected(self, on: bool, label: str = "") -> None:
+        self.stack.setCurrentIndex(1 if on else 0)
+        self.badge.setText(label if on else _("non connesso"))
+        for w in (self.btn_up, self.btn_home, self.btn_refresh, self.path):
+            w.setEnabled(on)
+        self.btn_nc.setEnabled(on and bool(self.win.ctx and self.win.ctx.profile.nc_datadir))
+        if not on:
+            self.model.removeRows(0, self.model.rowCount())
+            self.entries = {}
+            self.info.setText("")
+
+    def selected_entries(self) -> list[RemoteEntry]:
+        rows = {self.proxy.mapToSource(i).row() for i in self.view.selectionModel().selectedRows(0)}
+        out = []
+        for r in sorted(rows):
+            e = self.model.item(r, 0).data(ENTRY_ROLE)
+            if e is not None:
+                out.append(e)
+        return out
+
+    def selected_paths(self) -> list[str]:
+        return [e.path for e in self.selected_entries()]
+
+    def navigate(self, path: str) -> None:
+        ctx = self.win.ctx
+        if ctx is None:
+            return
+        path = path.strip() or "/"
+        if path.startswith("~"):
+            path = (self.win.remote_home or "/") + path[1:]
+        path = core.norm_remote_dir(path)
+        self.busy.show()
+        self.path.setEnabled(False)
+        run_bg(lambda: core.list_dir(ctx, path), lambda entries: self._loaded(path, entries), self._failed)
+
+    def _fill(self, entries: list[RemoteEntry]) -> None:
+        self.model.removeRows(0, self.model.rowCount())
+        dir_icon = ICONS.get("folder", "accent")
+        file_icon = ICONS.get("file", "muted")
+        link_icon = ICONS.get("link", "muted")
+        for e in sorted(entries, key=lambda x: (not x.is_dir, x.name.lower())):
+            ic = dir_icon if e.is_dir else link_icon if e.kind == "l" else file_icon
+            name = QStandardItem(ic, e.name)
+            name.setData(e, ENTRY_ROLE)
+            kind = _("cartella") if e.is_dir else _("collegamento") if e.kind == "l" else _("file")
+            name.setToolTip(f"{e.path}\n{kind}")
+            name.setData(f"{e.name}, {kind}", Qt.ItemDataRole.AccessibleTextRole)
+            size = QStandardItem("" if e.is_dir else human_size(e.size))
+            size.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.model.appendRow([name, size, QStandardItem(e.mtime), QStandardItem(e.mode)])
+
+    def _loaded(self, path: str, entries: list[RemoteEntry]) -> None:
+        self.busy.hide()
+        self.path.setEnabled(True)
+        self.cwd = path
+        self.path.setText(path)
+        self.entries = {e.path: e for e in entries}
+        self._fill(entries)
+        self.view.resizeColumnToContents(1)
+        self.view.resizeColumnToContents(2)
+        n_dirs = sum(1 for e in entries if e.is_dir)
+        total = sum(e.size for e in entries if not e.is_dir)
+        self.info.setText(_("{dirs} cartelle, {files} file ({size} in questa cartella)",
+                            dirs=n_dirs, files=len(entries) - n_dirs, size=human_size(total)))
+        if self.proxy.rowCount():
+            self.view.setCurrentIndex(self.proxy.index(0, 0))
+        self.win.fade(self.view)
+        self.navigated.emit(path)
+
+    def _failed(self, msg: str) -> None:
+        self.busy.hide()
+        self.path.setEnabled(True)
+        self.path.setText(self.cwd)
+        self.win.error(_("Impossibile aprire la cartella remota"), msg)
+
+    def refresh(self) -> None:
+        self.navigate(self.cwd)
+
+    def go_up(self) -> None:
+        if self.cwd != "/":
+            self.navigate(posixpath.dirname(self.cwd.rstrip("/")) or "/")
+
+    def go_home(self) -> None:
+        self.navigate(self.win.remote_home or "/")
+
+    def go_nc(self) -> None:
+        if self.win.ctx and self.win.ctx.profile.nc_datadir:
+            self.navigate(self.win.ctx.profile.nc_datadir)
+
+    def _activated(self, idx: QModelIndex) -> None:
+        e = self.model.item(self.proxy.mapToSource(idx).row(), 0).data(ENTRY_ROLE)
+        if e is None:
+            return
+        if e.is_dir or e.kind == "l":
+            self.navigate(e.path)
+        else:
+            self.downloadRequested.emit([e.path], "")
+
+    def _menu(self, pos) -> None:
+        paths = self.selected_paths()
+        m = QMenu(self)
+        a = m.addAction(ICONS.get("download"), _("Scarica nella cartella locale aperta") + "\tCtrl+D")
+        a.setEnabled(bool(paths))
+        a.triggered.connect(lambda: self.downloadRequested.emit(paths, ""))
+        a = m.addAction(ICONS.get("folder-open"), _("Scarica in…"))
+        a.setEnabled(bool(paths))
+        a.triggered.connect(self._download_to)
+        m.addSeparator()
+        a = m.addAction(ICONS.get("size"), _("Calcola dimensione (con esclusioni attive)"))
+        a.triggered.connect(lambda: self.sizeRequested.emit(paths or [self.cwd]))
+        a = m.addAction(ICONS.get("copy"), _("Copia percorso"))
+        a.triggered.connect(lambda: QGuiApplication.clipboard().setText("\n".join(paths or [self.cwd])))
+        m.addSeparator()
+        a = m.addAction(ICONS.get("refresh"), _("Aggiorna") + "\tF5")
+        a.triggered.connect(self.refresh)
+        m.exec(self.view.viewport().mapToGlobal(pos))
+
+    def _download_to(self) -> None:
+        paths = self.selected_paths()
+        d = QFileDialog.getExistingDirectory(self, _("Scarica in…"), self.win.local_pane.cwd())
+        if d and paths:
+            self.downloadRequested.emit(paths, d)
+
+
+# --------------------------------------------------------------------------- #
+# Pannello locale (a destra)                                                    #
+# --------------------------------------------------------------------------- #
+class LocalView(QTreeView):
+    remoteDropped = Signal(list, str)
+
+    def __init__(self, model: QFileSystemModel):
+        super().__init__()
+        self.fs = model
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+
+    def _target_dir(self, pos) -> str:
+        idx = self.indexAt(pos)
+        if idx.isValid() and self.fs.isDir(idx):
+            return self.fs.filePath(idx)
+        return self.fs.filePath(self.rootIndex())
+
+    def dragEnterEvent(self, e) -> None:
+        if e.mimeData().hasFormat(REMOTE_MIME):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e) -> None:
+        self.dragEnterEvent(e)
+
+    def dropEvent(self, e) -> None:
+        if not e.mimeData().hasFormat(REMOTE_MIME):
+            e.ignore()
+            return
+        paths = [p for p in bytes(e.mimeData().data(REMOTE_MIME)).decode("utf-8").split("\n") if p]
+        e.acceptProposedAction()
+        self.remoteDropped.emit(paths, self._target_dir(e.position().toPoint()))
+
+
+class LocalPane(QFrame):
+    def __init__(self, win: MainWindow, start: str):
+        super().__init__()
+        self.setObjectName("card")
+        self.win = win
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        self._head_icon = QLabel()
+        self._head_icon.setPixmap(ICONS.get("laptop", "accent").pixmap(22, 22))
+        head.addWidget(self._head_icon)
+        head.addWidget(title_label(_("Locale (questo computer)")))
+        self.badge = QLabel("")
+        self.badge.setObjectName("badge")
+        head.addWidget(self.badge)
+        head.addStretch(1)
+        lay.addLayout(head)
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        self.btn_up = tool_button("up", _("Cartella superiore"), _("Cartella locale superiore"), self.go_up)
+        bar.addWidget(self.btn_up)
+        bar.addWidget(tool_button("home", _("Home locale"), _("La tua cartella home"),
+                                  lambda: self.navigate(str(Path.home()))))
+        bar.addWidget(tool_button("folder-plus", _("Nuova cartella"), _("Crea una nuova cartella qui"),
+                                  self.new_folder))
+        self.path = QLineEdit()
+        a11y(self.path, _("Cartella locale di destinazione"),
+             _("Cartella locale di destinazione: i download finiscono qui. Scrivi un percorso e premi Invio."))
+        self.path.returnPressed.connect(lambda: self.navigate(self.path.text()))
+        bar.addWidget(self.path, 1)
+        bar.addWidget(tool_button("folder-open", _("Scegli cartella"), _("Scegli la cartella di destinazione"),
+                                  self.browse))
+        bar.addWidget(tool_button("external", _("Apri nel file manager"),
+                                  _("Apri la cartella nel file manager del sistema"), self.open_external))
+        lay.addLayout(bar)
+        self.fs = QFileSystemModel()
+        self._provider = ThemedIconProvider()
+        self.fs.setIconProvider(self._provider)
+        self.fs.setRootPath("")
+        self.fs.setReadOnly(True)
+        self.view = LocalView(self.fs)
+        self.view.setModel(self.fs)
+        self.view.setRootIsDecorated(False)
+        self.view.setSortingEnabled(True)
+        self.view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.view.setAlternatingRowColors(True)
+        self.view.setUniformRowHeights(True)
+        self.view.setIconSize(QSize(18, 18))
+        self.view.hideColumn(2)
+        self.view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.view.header().setStretchLastSection(False)
+        self.view.activated.connect(self._activated)
+        a11y(self.view, _("File locali"),
+             _("Invio o doppio clic per aprire una cartella. Rilascia qui gli elementi trascinati dal "
+               "pannello remoto: finiscono nella cartella sotto il mouse o in quella aperta."))
+        lay.addWidget(self.view, 1)
+        self.free = muted_label()
+        lay.addWidget(self.free)
+        self.navigate(start if start and os.path.isdir(start) else str(Path.home()))
+
+    def recolor(self) -> None:
+        self._head_icon.setPixmap(ICONS.get("laptop", "accent").pixmap(22, 22))
+        self.view.viewport().update()
+
+    def cwd(self) -> str:
+        return self.fs.filePath(self.view.rootIndex()) or str(Path.home())
+
+    def navigate(self, path: str) -> None:
+        path = os.path.expanduser(path.strip())
+        if not os.path.isdir(path):
+            self.win.error(_("Cartella locale"), _("La cartella non esiste: {path}", path=path))
+            self.path.setText(self.cwd())
+            return
+        self.view.setRootIndex(self.fs.index(path))
+        self.path.setText(os.path.normpath(path))
+        self.win.cfg.last_local_dir = path
+        self.update_free()
+
+    def update_free(self) -> None:
+        try:
+            u = shutil.disk_usage(self.cwd())
+        except OSError:
+            self.free.setText("")
+            self.badge.setText("")
+            return
+        self.free.setText(_("Spazio libero: {free} su {total}", free=human_size(u.free), total=human_size(u.total)))
+        self.badge.setText(_("{free} liberi", free=human_size(u.free)))
+
+    def go_up(self) -> None:
+        parent = os.path.dirname(os.path.normpath(self.cwd()))
+        if parent and parent != self.cwd():
+            self.navigate(parent)
+
+    def browse(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, _("Cartella di destinazione"), self.cwd())
+        if d:
+            self.navigate(d)
+
+    def open_external(self) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.cwd()))
+
+    def new_folder(self) -> None:
+        name, ok = QInputDialog.getText(self, _("Nuova cartella"), _("Nome:"))
+        if ok and name.strip():
+            try:
+                os.makedirs(os.path.join(self.cwd(), name.strip()), exist_ok=False)
+            except OSError as exc:
+                self.win.error(_("Nuova cartella"), str(exc))
+
+    def _activated(self, idx: QModelIndex) -> None:
+        if self.fs.isDir(idx):
+            self.navigate(self.fs.filePath(idx))
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.fs.filePath(idx)))
+
+
+# --------------------------------------------------------------------------- #
+# Coda dei trasferimenti                                                        #
+# --------------------------------------------------------------------------- #
+STATUS_TEXT = {
+    "queued": N_("In coda"), "running": N_("In corso"), "retrying": N_("Riprovo…"), "paused": N_("In pausa"),
+    "done": N_("✔ Completato"), "warning": N_("⚠ Con avvisi"), "failed": N_("✖ Fallito"),
+    "cancelled": N_("Annullato"),
+}
+COLUMNS = [N_("Elemento"), N_("Destinazione"), N_("Dimensione"), N_("Avanzamento"), N_("Velocità"),
+           N_("Tempo rimasto"), N_("Stato"), N_("File corrente")]
+
+
+class JobsModel(QAbstractTableModel):
+    def __init__(self, colors: Callable[[], dict[str, str]]):
+        super().__init__()
+        self.jobs: list[TransferJob] = []
+        self.colors = colors
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.jobs)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return len(COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return _(COLUMNS[section])
+        return None
+
+    def status_text(self, j: TransferJob) -> str:
+        txt = _(STATUS_TEXT.get(j.status, j.status))
+        if j.result and j.status in ("failed", "warning", "paused"):
+            txt += f" - {j.result.message}"
+        return txt
+
+    def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        j = self.jobs[index.row()]
+        col = index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            running = j.status == "running"
+            values = [
+                j.label, j.dest_dir, human_size(j.size_hint) if j.size_hint is not None else "…",
+                j.progress.percent, j.progress.speed if running else "", j.progress.eta if running else "",
+                self.status_text(j), j.progress.current_file if j.status in ("running", "retrying") else "",
+            ]
+            return values[col]
+        if role == Qt.ItemDataRole.AccessibleTextRole and col == 3:
+            return _("{pct} per cento", pct=j.progress.percent)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            lines = [_("Sorgente: {src}", src=", ".join(j.sources)), _("Destinazione: {dst}", dst=j.dest_dir)]
+            if j.result:
+                lines.append(_("Esito: {msg} (tentativi: {n})", msg=j.result.message, n=j.result.attempts))
+                lines.append(_("Log: {path}", path=j.result.log_path))
+            return "\n".join(lines)
+        if role == Qt.ItemDataRole.ForegroundRole and col == 6:
+            key = {"done": "ok", "warning": "warn", "failed": "err", "retrying": "warn"}.get(j.status)
+            return QColor(self.colors()[key]) if key else None
+        return None
+
+    def add(self, jobs: list[TransferJob]) -> None:
+        if jobs:
+            self.beginInsertRows(QModelIndex(), len(self.jobs), len(self.jobs) + len(jobs) - 1)
+            self.jobs.extend(jobs)
+            self.endInsertRows()
+
+    def refresh(self, job_id: int) -> None:
+        for r, j in enumerate(self.jobs):
+            if j.id == job_id:
+                self.dataChanged.emit(self.index(r, 0), self.index(r, len(COLUMNS) - 1))
+                return
+
+    def remove_where(self, pred: Callable[[TransferJob], bool]) -> None:
+        for r in range(len(self.jobs) - 1, -1, -1):
+            if pred(self.jobs[r]):
+                self.beginRemoveRows(QModelIndex(), r, r)
+                del self.jobs[r]
+                self.endRemoveRows()
+
+
+class ProgressDelegate(QStyledItemDelegate):
+    def __init__(self, parent: QWidget, colors: Callable[[], dict[str, str]]):
+        super().__init__(parent)
+        self.colors = colors
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionProgressBar()
+        opt.rect = option.rect.adjusted(4, 6, -4, -6)
+        opt.minimum, opt.maximum = 0, 100
+        opt.progress = int(index.data() or 0)
+        opt.text = f"{opt.progress}%"
+        opt.textVisible = True
+        # testo sopra la parte piena: colore del testo dei pulsanti primari (contrasto >= 4.5:1)
+        pal = QPalette(option.palette)
+        c = self.colors()
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(c["accent"]))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor(c["accent_text"]))
+        pal.setColor(QPalette.ColorRole.Text, QColor(c["text"]))
+        pal.setColor(QPalette.ColorRole.Base, QColor(c["alt"]))
+        opt.palette = pal
+        opt.state = option.state | QStyle.StateFlag.State_Horizontal
+        QApplication.style().drawControl(QStyle.ControlElement.CE_ProgressBar, opt, painter)
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(120, 30)
+
+
+def _is_interesting(line: str) -> bool:
+    """Righe da mostrare nel log della GUI (i nomi dei file vanno solo nel log di rsync)."""
+    starts = ("rsync", "!!", "$ ", "≠", "Number of", "Total ", "sent ", "total size", "Literal data",
+              "Matched data", "File list", "ssh:", "sudo:", "Warning", "WARNING", "ERROR")
+    low = line.lower()
+    return line.startswith(starts) or any(w in low for w in ("error", "denied", "vanished", "failed"))
+
+
+class QueueManager(QObject):
+    """Avvia i lavori in coda rispettando il numero di trasferimenti simultanei."""
+
+    jobChanged = Signal(int)
+    logLine = Signal(str)
+    finished = Signal()
+
+    def __init__(self, win: MainWindow):
+        super().__init__()
+        self.win = win
+        self.model = JobsModel(lambda: win.colors)
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(32)
+        self.active = False
+        self._enabling = False
+        self.running: set[int] = set()
+        self.jobChanged.connect(self.model.refresh)
+
+    def add(self, jobs: list[TransferJob]) -> None:
+        self.model.add(jobs)
+        if self.win.cfg.auto_start:
+            self.start()
+
+    def start(self) -> None:
+        win = self.win
+        if not win.ctx:
+            win.error(_("Coda"), _("Collegati prima alla VM."))
+            return
+        if not any(j.status == "queued" for j in self.model.jobs):
+            return
+        if win.cfg.nc_maintenance_during_queue and not win.maintenance_on:
+            if not (win.ctx.profile.nc_occ or win.nc_occ.text().strip()):
+                win.log(_("Manutenzione automatica richiesta ma il comando occ è vuoto: proseguo senza."))
+            elif not self._enabling:
+                self._enabling = True
+                win.log(_("Attivo la modalità manutenzione prima di iniziare…"))
+                win.nc_set_maintenance(True, then=self._after_maintenance, on_fail=self._after_maintenance)
+                return
+            else:
+                return
+        self.active = True
+        self._schedule()
+
+    def _after_maintenance(self) -> None:
+        self._enabling = False
+        self.active = True
+        self._schedule()
+
+    def _schedule(self) -> None:
+        if not self.active or not self.win.ctx:
+            return
+        limit = max(1, self.win.cfg.options.parallel)
+        for j in self.model.jobs:
+            if len(self.running) >= limit:
+                break
+            if j.status == "queued" and j.id not in self.running:
+                self._launch(j)
+        if not self.running and not any(j.status == "queued" for j in self.model.jobs):
+            self.active = False
+            self.finished.emit()
+
+    def _launch(self, job: TransferJob) -> None:
+        ctx = self.win.ctx
+        assert ctx is not None
+        opts = TransferOptions.from_dict(self.win.cfg.options.to_dict())  # istantanea
+        self.running.add(job.id)
+        job.status = "running"
+        self.jobChanged.emit(job.id)
+
+        def on_line(j: TransferJob, s: str) -> None:
+            if _is_interesting(s):
+                self.logLine.emit(f"[{j.label}] {s}")
+
+        def work() -> core.JobResult:
+            return job.run(ctx, opts, on_progress=lambda j: self.jobChanged.emit(j.id), on_line=on_line,
+                           on_status=lambda j: self.jobChanged.emit(j.id))
+
+        def done(res: core.JobResult) -> None:
+            self.running.discard(job.id)
+            self.logLine.emit(_("[{label}] {msg} - tentativi {n}, durata {dur}. Log rsync: {path}",
+                                label=job.label, msg=res.message, n=res.attempts,
+                                dur=core.human_duration(res.elapsed), path=res.log_path))
+            self.jobChanged.emit(job.id)
+            self._schedule()
+
+        def failed(msg: str) -> None:
+            self.running.discard(job.id)
+            job.status = "failed"
+            job.result = core.JobResult("failed", -1, msg.splitlines()[0], 0, 0.0)
+            self.logLine.emit(_("[{label}] ERRORE: {msg}", label=job.label, msg=msg))
+            self.jobChanged.emit(job.id)
+            self._schedule()
+
+        run_bg(work, done, failed, pool=self.pool)
+
+    def pause(self, jobs: list[TransferJob]) -> None:
+        for j in jobs:
+            if j.status in ("running", "retrying"):
+                j.stop(pause=True)
+            elif j.status == "queued":
+                j.status = "paused"
+                self.jobChanged.emit(j.id)
+
+    def resume(self, jobs: list[TransferJob]) -> None:
+        for j in jobs:
+            if j.status in ("paused", "failed", "cancelled", "warning"):
+                j.reset_for_resume()
+                self.jobChanged.emit(j.id)
+        self.start()
+
+    def cancel(self, jobs: list[TransferJob]) -> None:
+        for j in jobs:
+            if j.status in ("running", "retrying"):
+                j.stop(pause=False)
+            elif j.status in ("queued", "paused"):
+                j.status = "cancelled"
+                self.jobChanged.emit(j.id)
+
+    def stop_all(self) -> None:
+        self.active = False
+        self.pause(list(self.model.jobs))
+
+    def busy(self) -> bool:
+        return bool(self.running)
+
+
+# --------------------------------------------------------------------------- #
+# Dialoghi                                                                      #
+# --------------------------------------------------------------------------- #
+CIPHERS = ["", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com", "aes128-ctr"]
+
+
+def form_row(form: QFormLayout, label: str, widget: QWidget, description: str = "") -> None:
+    """Riga di form con etichetta collegata (Alt+lettera porta al campo) e nome accessibile."""
+    lab = QLabel(label)
+    lab.setBuddy(widget)
+    a11y(widget, label.replace("&", ""), description)
+    form.addRow(lab, widget)
+
+
+class ProfileForm(QWidget):
+    def __init__(self, supports_password: bool):
+        super().__init__()
+        f = QFormLayout(self)
+        f.setVerticalSpacing(10)
+        self.name = QLineEdit()
+        self.host = QLineEdit()
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setValue(22)
+        self.user = QLineEdit()
+        self.key = QLineEdit()
+        key_row = QWidget()
+        kl = QHBoxLayout(key_row)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.addWidget(self.key, 1)
+        kl.addWidget(push_button(_("Sfoglia…"), _("Scegli il file della chiave privata"), self._browse_key))
+        self.sudo = QCheckBox(_("Leggi i file con &sudo (necessario per i dati di Nextcloud di www-data)"))
+        a11y(self.sudo, _("Usa sudo"), _("Avvia rsync sulla VM con 'sudo -n rsync': serve una regola NOPASSWD "
+                                         "in sudoers (vedi README)"))
+        self.sudo_cmd = QLineEdit()
+        self.sudo_cmd.setPlaceholderText("sudo -n rsync")
+        self.cipher = QComboBox()
+        self.cipher.setEditable(True)
+        self.cipher.addItems(CIPHERS)
+        self.extra = QLineEdit()
+        self.start = QLineEdit()
+        self.datadir = QLineEdit()
+        self.occ = QLineEdit()
+        self.occ.setPlaceholderText("sudo -n -u www-data php /var/www/nextcloud/occ")
+        form_row(f, _("&Nome"), self.name, _("Nome del sito, come nel Site Manager di FileZilla"))
+        form_row(f, _("&Host"), self.host, _("Nome o indirizzo IP della VM (anche un alias di ~/.ssh/config)"))
+        form_row(f, _("&Porta"), self.port, _("Porta SSH, di solito 22"))
+        form_row(f, _("&Utente"), self.user, _("Utente SSH. Vuoto = quello di ~/.ssh/config o l'utente locale"))
+        lab = QLabel(_("&Chiave privata"))
+        lab.setBuddy(self.key)
+        a11y(self.key, _("Chiave privata"), _("Chiave privata (es. ~/.ssh/id_ed25519). Vuoto = chiavi predefinite "
+                                              "o ssh-agent"))
+        f.addRow(lab, key_row)
+        f.addRow("", self.sudo)
+        form_row(f, _("Comando s&udo"), self.sudo_cmd, _("Comando rsync remoto quando sudo è attivo"))
+        form_row(f, _("C&ifrario SSH"), self.cipher, _("Cifrario SSH. aes128-gcm è il più veloce su CPU con AES-NI; "
+                                                      "vuoto = predefinito"))
+        form_row(f, _("&Opzioni ssh"), self.extra, _("Opzioni ssh aggiuntive, es. -o ProxyJump=bastione"))
+        form_row(f, _("Cartella i&niziale"), self.start, _("Cartella remota aperta dopo la connessione (vuoto = home)"))
+        form_row(f, _("&Data dir Nextcloud"), self.datadir,
+                 _("Data directory di Nextcloud: attiva il preset di esclusioni (si può rilevare)"))
+        form_row(f, _("Comando o&cc"), self.occ, _("Comando occ, es. sudo -n -u www-data php /var/www/nextcloud/occ"))
+        if not supports_password:
+            note = _("Con questo rsync (Windows) si usano solo chiavi SSH: password non supportata.")
+            f.addRow("", muted_label(note))
+
+    def _browse_key(self) -> None:
+        fn, _filter = QFileDialog.getOpenFileName(self, _("Chiave privata SSH"), str(Path.home() / ".ssh"))
+        if fn:
+            self.key.setText(fn)
+
+    def load(self, p: Profile) -> None:
+        self.name.setText(p.name)
+        self.host.setText(p.host)
+        self.port.setValue(int(p.port or 22))
+        self.user.setText(p.user)
+        self.key.setText(p.identity)
+        self.sudo.setChecked(p.use_sudo)
+        self.sudo_cmd.setText("" if p.sudo_rsync == "sudo -n rsync" else p.sudo_rsync)
+        self.cipher.setCurrentText(p.cipher)
+        self.extra.setText(p.extra_ssh)
+        self.start.setText(p.remote_start)
+        self.datadir.setText(p.nc_datadir)
+        self.occ.setText(p.nc_occ)
+
+    def dump(self) -> Profile:
+        return Profile(
+            name=self.name.text().strip() or self.host.text().strip(), host=self.host.text().strip(),
+            port=self.port.value(), user=self.user.text().strip(), identity=self.key.text().strip(),
+            use_sudo=self.sudo.isChecked(), sudo_rsync=self.sudo_cmd.text().strip() or "sudo -n rsync",
+            cipher=self.cipher.currentText().strip(), extra_ssh=self.extra.text().strip(),
+            remote_start=self.start.text().strip(), nc_datadir=self.datadir.text().strip(),
+            nc_occ=self.occ.text().strip(),
+        )
+
+
+class SiteManager(QDialog):
+    """Gestione siti, come in FileZilla."""
+
+    def __init__(self, parent: MainWindow):
+        super().__init__(parent)
+        self.setWindowTitle(_("Gestione siti"))
+        self.resize(860, 560)
+        self.win = parent
+        self.profiles = [Profile.from_dict(p.to_dict()) for p in parent.cfg.profiles]
+        self.chosen: Profile | None = None
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(12)
+        left_card, left = card(lay)
+        left.addWidget(title_label(_("Siti salvati")))
+        self.list = QListWidget()
+        a11y(self.list, _("Siti salvati"), _("Siti salvati. Invio o doppio clic per connettersi."))
+        self.list.currentRowChanged.connect(self._select)
+        self.list.itemActivated.connect(lambda _i: self._connect())
+        left.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        row.addWidget(push_button(_("Nuovo"), _("Crea un nuovo sito"), self._new))
+        row.addWidget(push_button(_("Duplica"), _("Copia il sito selezionato"), self._dup))
+        row.addWidget(push_button(_("Elimina"), _("Elimina il sito selezionato"), self._del))
+        left.addLayout(row)
+        left_card.setMaximumWidth(320)
+        _right_card, right = card(lay)
+        self.form = ProfileForm(parent.backend.supports_password if parent.backend else True)
+        right.addWidget(self.form, 1)
+        bb = QHBoxLayout()
+        bb.addStretch(1)
+        bb.addWidget(push_button(_("Chiudi"), _("Chiudi senza connettersi"), self.reject))
+        bb.addWidget(push_button(_("Salva"), _("Salva i siti"), self._save))
+        bb.addWidget(push_button(_("Salva e connetti"), _("Salva e connettiti al sito selezionato"), self._connect,
+                                 "plug", primary=True))
+        right.addLayout(bb)
+        self._cur = -1
+        self._fill()
+        if not self.profiles:
+            self._new()
+
+    def _fill(self) -> None:
+        self.list.blockSignals(True)
+        self.list.clear()
+        for p in self.profiles:
+            self.list.addItem(QListWidgetItem(ICONS.get("server"), p.name or p.host or _("(senza nome)")))
+        self.list.blockSignals(False)
+        if self.profiles:
+            row = max(0, min(self._cur, len(self.profiles) - 1))
+            self._cur = -1
+            self.list.setCurrentRow(row)
+
+    def _store_current(self) -> None:
+        if 0 <= self._cur < len(self.profiles):
+            self.profiles[self._cur] = self.form.dump()
+            item = self.list.item(self._cur)
+            if item:
+                item.setText(self.profiles[self._cur].name or _("(senza nome)"))
+
+    def _select(self, row: int) -> None:
+        if row == self._cur:
+            return
+        self._store_current()
+        self._cur = row
+        if 0 <= row < len(self.profiles):
+            self.form.load(self.profiles[row])
+
+    def _new(self) -> None:
+        self._store_current()
+        self.profiles.append(Profile(name=_("Nuovo sito {n}", n=len(self.profiles) + 1)))
+        self._cur = len(self.profiles) - 1
+        self._fill()
+        self.form.host.setFocus()
+
+    def _dup(self) -> None:
+        self._store_current()
+        if 0 <= self._cur < len(self.profiles):
+            p = Profile.from_dict(self.profiles[self._cur].to_dict())
+            p.name += _(" (copia)")
+            self.profiles.append(p)
+            self._cur = len(self.profiles) - 1
+            self._fill()
+
+    def _del(self) -> None:
+        if 0 <= self._cur < len(self.profiles):
+            name = self.profiles[self._cur].name
+            if QMessageBox.question(self, _("Elimina sito"), _("Eliminare il sito «{name}»?", name=name)) \
+                    == QMessageBox.StandardButton.Yes:
+                del self.profiles[self._cur]
+                self._cur = max(0, self._cur - 1)
+                self._fill()
+
+    def _save(self) -> bool:
+        self._store_current()
+        names = [p.name for p in self.profiles]
+        if len(set(names)) != len(names):
+            QMessageBox.warning(self, _("Gestione siti"), _("Due siti hanno lo stesso nome: rinominane uno."))
+            return False
+        self.win.cfg.profiles = self.profiles
+        self.win.save_config()
+        self.win.reload_profiles()
+        return True
+
+    def _connect(self) -> None:
+        if self._save() and 0 <= self._cur < len(self.profiles):
+            self.chosen = self.profiles[self._cur]
+            self.accept()
+
+
+class BackendDialog(QDialog):
+    def __init__(self, parent: MainWindow):
+        super().__init__(parent)
+        self.win = parent
+        self.setWindowTitle(_("rsync locale"))
+        self.resize(680, 420)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 14)
+        _c, cl = card(lay)
+        cl.addWidget(title_label(_("rsync trovati su questo computer")))
+        cl.addWidget(muted_label(_("Il primo dell'elenco è quello usato in automatico.")))
+        self.found = QTextBrowser()
+        a11y(self.found, _("rsync trovati"))
+        cl.addWidget(self.found, 1)
+        f = QFormLayout()
+        self.kind = QComboBox()
+        for k, t in (("", _("Automatico")), ("native", _("Nativo (Linux/macOS)")), ("cwrsync", "cwRsync (Windows)"),
+                     ("msys2", "MSYS2 (Windows)"), ("wsl", "WSL (Windows)")):
+            self.kind.addItem(t, k)
+        self.kind.setCurrentIndex(max(0, self.kind.findData(parent.cfg.backend_kind)))
+        self.rsync = QLineEdit(parent.cfg.custom_rsync)
+        self.rsync.setPlaceholderText(_("vuoto = ricerca automatica"))
+        self.ssh = QLineEdit(parent.cfg.custom_ssh)
+        self.ssh.setPlaceholderText(_("vuoto = ssh dello stesso pacchetto di rsync"))
+        form_row(f, _("&Preferenza"), self.kind, _("Preferenza di backend. Su Windows: cwRsync o MSYS2 usano il "
+                                                   "loro ssh.exe, WSL usa ssh e chiavi della distro Linux"))
+        form_row(f, _("&rsync personalizzato"), self.rsync,
+                 _("Percorso di rsync da usare al posto di quello trovato (es. /opt/homebrew/bin/rsync)"))
+        form_row(f, _("&ssh personalizzato"), self.ssh, _("Percorso del client ssh da usare"))
+        cl.addLayout(f)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.found.setPlainText(_("Ricerca in corso…"))
+        run_bg(core.detect_backends, self._show, self.found.setPlainText)
+
+    def _show(self, backends: list[core.Backend]) -> None:
+        if not backends:
+            self.found.setPlainText(core.backend_help())
+            return
+        self.found.setPlainText("\n".join(f"[{b.kind}] {b.label}\n    {b.version_text}" for b in backends))
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent: MainWindow):
+        super().__init__(parent)
+        self.setWindowTitle(_("Informazioni su {app}", app=APP_NAME))
+        self.resize(640, 500)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 14)
+        _c, cl = card(lay)
+        head = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(app_icon().pixmap(72, 72))
+        icon.setAccessibleName(_("Icona del programma"))
+        head.addWidget(icon)
+        b = parent.backend
+        info = QLabel(
+            f"<h2>{APP_NAME} {__version__}</h2>"
+            + _("Build {date}", date=__build_date__) + "<br>"
+            + f"Python {sys.version.split()[0]}, Qt {__import__('PySide6').__version__}<br>"
+            + f"rsync: {b.version_text if b else '-'} [{b.kind if b else '-'}]<br>"
+            + _("Log: {path}", path=core.log_dir()))
+        info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(info, 1)
+        cl.addLayout(head)
+        text = QTextBrowser()
+        doc = core.__doc__ or ""
+        text.setPlainText(doc[doc.find("Changelog"):] if "Changelog" in doc else doc)
+        a11y(text, _("Changelog"))
+        cl.addWidget(text, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+
+# --------------------------------------------------------------------------- #
+# Finestra principale                                                           #
+# --------------------------------------------------------------------------- #
+class MainWindow(QMainWindow):
+    def __init__(self, cfg: AppConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.ctx: SshContext | None = None
+        self.backend: core.Backend | None = None
+        self.remote_home = ""
+        self.maintenance_on = False
+        self._space_warned: set[str] = set()
+        self._anims: list[QPropertyAnimation] = []
+        self.colors = theme.apply(QApplication.instance(), cfg.theme)  # type: ignore[arg-type]
+        ICONS.recolor(self.colors)
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.setWindowIcon(app_icon())
+        self.resize(1360, 880)
+        self._build_menu()
+        top = self._build_topbar()
+        self.remote_pane = RemotePane(self)
+        self.local_pane = LocalPane(self, cfg.last_local_dir)
+        self.queue = QueueManager(self)
+        self.queue.logLine.connect(self.log)
+        self.queue.finished.connect(self._queue_finished)
+        self.queue.jobChanged.connect(lambda _i: self._update_global_progress())
+        self.remote_pane.downloadRequested.connect(self.download)
+        self.remote_pane.sizeRequested.connect(self.compute_size)
+        self.local_pane.view.remoteDropped.connect(self.download)
+
+        panes = QSplitter(Qt.Orientation.Horizontal)
+        panes.setChildrenCollapsible(False)
+        panes.setHandleWidth(10)
+        panes.addWidget(self.remote_pane)
+        mid = QWidget()
+        ml = QVBoxLayout(mid)
+        ml.setContentsMargins(4, 0, 4, 0)
+        ml.addStretch(1)
+        self.btn_dl = push_button(_("Scarica"), _("Scarica gli elementi selezionati a sinistra nella cartella locale "
+                                                  "aperta a destra (Ctrl+D)"),
+                                  lambda: self.download(self.remote_pane.selected_paths(), ""), "arrow-right",
+                                  primary=True)
+        self.btn_dl.setLayoutDirection(Qt.LayoutDirection.RightToLeft)  # freccia dopo il testo: «Scarica ▶»
+        ml.addWidget(self.btn_dl)
+        ml.addStretch(1)
+        panes.addWidget(mid)
+        panes.addWidget(self.local_pane)
+        panes.setStretchFactor(0, 1)
+        panes.setStretchFactor(2, 1)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self._build_queue_tab(), _("Coda trasferimenti"))
+        self.tabs.addTab(self._build_options_tab(), _("Opzioni rsync"))
+        self.tabs.addTab(self._build_nc_tab(), "Nextcloud")
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        a11y(self.log_view, _("Log"), _("Messaggi del programma e riepiloghi di rsync"))
+        self.tabs.addTab(self.log_view, _("Log"))
+        bottom, bl = card()
+        bl.setContentsMargins(8, 4, 8, 8)
+        bl.addWidget(self.tabs)
+
+        vsplit = QSplitter(Qt.Orientation.Vertical)
+        vsplit.setChildrenCollapsible(False)
+        vsplit.setHandleWidth(10)
+        vsplit.addWidget(panes)
+        vsplit.addWidget(bottom)
+        vsplit.setStretchFactor(0, 3)
+        vsplit.setStretchFactor(1, 2)
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(12, 8, 12, 6)
+        cl.setSpacing(10)
+        cl.addWidget(top)
+        cl.addWidget(vsplit, 1)
+        self.setCentralWidget(central)
+
+        self.conn_label = QLabel("○ " + _("Non connesso"))
+        self.conn_label.setAccessibleName(_("Stato della connessione"))
+        self.global_label = QLabel("")
+        self.global_bar = QProgressBar()
+        self.global_bar.setMaximumWidth(220)
+        self.global_bar.setMaximumHeight(12)
+        self.global_bar.setTextVisible(False)  # la percentuale è nell'etichetta: sempre leggibile
+        a11y(self.global_bar, _("Avanzamento complessivo della coda"))
+        self.global_bar.hide()
+        self.statusBar().addPermanentWidget(self.global_label)
+        self.statusBar().addPermanentWidget(self.global_bar)
+        self.statusBar().addPermanentWidget(self.conn_label)
+        self._shortcuts()
+        self._tab_order()
+        self.reload_profiles()
+        QTimer.singleShot(0, self._init_backend)
+        self.log(_("{app} {ver} avviato. Log dei trasferimenti in {path}", app=APP_NAME, ver=__version__,
+                   path=core.log_dir()))
+
+    # -- costruzione ------------------------------------------------------- #
+    def _act(self, menu: QMenu, text: str, slot: Callable[[], Any], shortcut: str = "",
+             icon_name: str = "") -> QAction:
+        a = QAction(text, self)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+        if icon_name:
+            ICONS.set(a, icon_name)
+        a.triggered.connect(lambda _c=False: slot())
+        menu.addAction(a)
+        return a
+
+    def _build_menu(self) -> None:
+        mb = self.menuBar()
+        m = mb.addMenu(_("&File"))
+        self._act(m, _("Gestione siti…"), self.open_site_manager, "Ctrl+S", "sites")
+        m.addSeparator()
+        self._act(m, _("Esci"), self.close, "Ctrl+Q")
+        v = mb.addMenu(_("&Visualizza"))
+        tm = v.addMenu(_("Tema"))
+        group = QActionGroup(self)
+        for key, label in theme.THEME_LABELS.items():
+            a = QAction(_(label), self, checkable=True)
+            a.setChecked(self.cfg.theme == key)
+            a.triggered.connect(lambda _c=False, k=key: self.set_theme(k))
+            group.addAction(a)
+            tm.addAction(a)
+        lm = v.addMenu(_("Lingua / Language"))
+        lgroup = QActionGroup(self)
+        for key, label in (("auto", _("Automatica (lingua del sistema)")), ("it", "Italiano"), ("en", "English")):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(self.cfg.language == key)
+            a.triggered.connect(lambda _c=False, k=key: self.set_language(k))
+            lgroup.addAction(a)
+            lm.addAction(a)
+        anim = QAction(_("Animazioni"), self, checkable=True)
+        anim.setChecked(self.cfg.animations)
+        anim.setToolTip(_("Brevi dissolvenze quando cambia il contenuto dei pannelli"))
+        anim.toggled.connect(self._toggle_anim)
+        v.addAction(anim)
+        t = mb.addMenu(_("&Strumenti"))
+        self._act(t, _("rsync locale…"), self.open_backend_dialog)
+        self._act(t, _("Apri cartella dei log"),
+                  lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(core.log_dir()))), icon_name="log")
+        h = mb.addMenu(_("&Aiuto"))
+        self._act(h, _("Guida rapida"), self.show_help, "F1", "info")
+        self._act(h, _("Informazioni…"), lambda: AboutDialog(self).exec())
+
+    def _build_topbar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topbar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(8)
+        self.q_profile = QComboBox()
+        self.q_profile.setMinimumWidth(170)
+        self.q_profile.activated.connect(self._profile_chosen)
+        self.q_host = QLineEdit()
+        self.q_host.setPlaceholderText(_("host o IP"))
+        self.q_user = QLineEdit()
+        self.q_user.setPlaceholderText(_("utente"))
+        self.q_user.setMaximumWidth(140)
+        self.q_port = QSpinBox()
+        self.q_port.setRange(1, 65535)
+        self.q_port.setValue(22)
+        self.q_port.setMaximumWidth(100)
+        self.q_key = QLineEdit()
+        self.q_key.setPlaceholderText(_("chiave privata (opzionale)"))
+        self.q_pass = QLineEdit()
+        self.q_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.q_pass.setPlaceholderText(_("password (opzionale)"))
+        self.q_pass.setMaximumWidth(170)
+        self.q_sudo = QCheckBox(_("Usa s&udo"))
+        a11y(self.q_sudo, _("Usa sudo"), _("Legge i file con 'sudo -n rsync' (serve per i dati Nextcloud di www-data)"))
+        self.btn_sites = tool_button("sites", _("Gestione siti"), _("Gestione siti (Ctrl+S)"), self.open_site_manager)
+        self.btn_connect = push_button(_("Connetti"), _("Collegati alla VM (Invio in un campo della barra)"),
+                                       self.toggle_connection, "plug", primary=True)
+        for e in (self.q_host, self.q_user, self.q_key, self.q_pass):
+            e.returnPressed.connect(self.toggle_connection)
+        fields = (
+            (_("S&ito"), self.q_profile, _("Siti salvati (Gestione siti, Ctrl+S)"), 0),
+            (_("&Host"), self.q_host, _("Nome o indirizzo IP della VM"), 2),
+            (_("U&tente"), self.q_user, _("Utente SSH"), 1),
+            (_("P&orta"), self.q_port, _("Porta SSH"), 0),
+            (_("C&hiave"), self.q_key, _("Chiave privata SSH. Vuoto = chiavi predefinite o ssh-agent"), 2),
+            (_("Pass&word"), self.q_pass, _("Password SSH: resta solo in memoria, non viene mai salvata. "
+                                            "Meglio le chiavi."), 1),
+        )
+        lay.addWidget(self.btn_sites)
+        for label, w, desc, stretch in fields:
+            lab = QLabel(label)
+            lab.setBuddy(w)
+            a11y(w, label.replace("&", ""), desc)
+            lay.addWidget(lab)
+            lay.addWidget(w, stretch)
+        lay.addWidget(self.q_sudo)
+        lay.addWidget(self.btn_connect)
+        return bar
+
+    def _build_queue_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 8, 4, 4)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        bar.addWidget(push_button(_("Avvia coda"), _("Avvia i trasferimenti in coda"), self.queue.start, "play"))
+        for text, desc, fn, ic in (
+            (_("Pausa"), _("Ferma i selezionati: riprendendo, rsync continua dai file parziali"), self.queue.pause,
+             "pause"),
+            (_("Riprendi"), _("Riprende (o ritenta) i selezionati"), self.queue.resume, "resume"),
+            (_("Annulla"), _("Annulla i selezionati (i file già scaricati restano)"), self.queue.cancel, "cancel"),
+        ):
+            bar.addWidget(push_button(text, desc, lambda f=fn: f(self._selected_jobs()), ic))
+        bar.addWidget(push_button(_("Rimuovi conclusi"), _("Toglie dalla lista i trasferimenti completati o annullati"),
+                                  lambda: self.queue.model.remove_where(lambda j: j.status in ("done", "cancelled")),
+                                  "clear"))
+        bar.addWidget(push_button(_("Apri log"), _("Apre il log rsync dell'elemento selezionato (elenco completo dei "
+                                                   "file copiati)"), self._open_job_log, "log"))
+        bar.addStretch(1)
+        self.auto_start = QCheckBox(_("Avvia subito"))
+        self.auto_start.setChecked(self.cfg.auto_start)
+        a11y(self.auto_start, _("Avvia subito"), _("Avvia la coda appena aggiungi un download"))
+        self.auto_start.toggled.connect(lambda v: setattr(self.cfg, "auto_start", v))
+        bar.addWidget(self.auto_start)
+        lay.addLayout(bar)
+        self.queue_view = QTableView()
+        self.queue_view.setModel(self.queue.model)
+        self.queue_view.setItemDelegateForColumn(3, ProgressDelegate(self.queue_view, lambda: self.colors))
+        self.queue_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.queue_view.setAlternatingRowColors(True)
+        self.queue_view.setShowGrid(False)
+        self.queue_view.verticalHeader().hide()
+        self.queue_view.verticalHeader().setDefaultSectionSize(34)
+        hh = self.queue_view.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hh.setStretchLastSection(True)
+        for col, width in enumerate((220, 230, 100, 150, 105, 125, 240)):
+            self.queue_view.setColumnWidth(col, width)
+        self.queue_view.activated.connect(lambda _i: self._open_job_log())
+        a11y(self.queue_view, _("Coda trasferimenti"),
+             _("Elenco dei download. Seleziona una riga e usa Pausa, Riprendi o Annulla; Invio apre il log."))
+        self.queue_empty = QLabel(_("La coda è vuota.\nSeleziona file o cartelle nel pannello remoto a sinistra e "
+                                    "trascinali a destra, oppure premi Ctrl+D."))
+        self.queue_empty.setObjectName("empty")
+        self.queue_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.queue_stack = QStackedWidget()
+        self.queue_stack.addWidget(self.queue_empty)
+        self.queue_stack.addWidget(self.queue_view)
+        self.queue.model.rowsInserted.connect(lambda *_a: self.queue_stack.setCurrentIndex(1))
+        self.queue.model.rowsRemoved.connect(
+            lambda *_a: self.queue_stack.setCurrentIndex(1 if self.queue.model.jobs else 0))
+        lay.addWidget(self.queue_stack, 1)
+        return w
+
+    def _build_options_tab(self) -> QWidget:
+        o = self.cfg.options
+        inner = QWidget()
+        grid = QGridLayout(inner)
+        grid.setHorizontalSpacing(28)
+        col1, col2 = QFormLayout(), QFormLayout()
+        for f in (col1, col2):
+            f.setVerticalSpacing(8)
+        grid.addLayout(col1, 0, 0)
+        grid.addLayout(col2, 0, 1)
+
+        def check(text: str, attr: str, desc: str, form: QFormLayout) -> QCheckBox:
+            cb = QCheckBox(text)
+            cb.setChecked(bool(getattr(o, attr)))
+            a11y(cb, text.replace("&", ""), desc)
+            cb.toggled.connect(lambda v: self._set_opt(attr, v))
+            form.addRow(cb)
+            return cb
+
+        def spin(label: str, attr: str, lo: int, hi: int, desc: str, form: QFormLayout, suffix: str = "") -> None:
+            sb = QSpinBox()
+            sb.setRange(lo, hi)
+            sb.setValue(int(getattr(o, attr)))
+            sb.setSuffix(suffix)
+            sb.setMaximumWidth(150)
+            sb.valueChanged.connect(lambda v: self._set_opt(attr, v))
+            form_row(form, label, sb, desc)
+
+        spin(_("&Trasferimenti simultanei"), "parallel", 1, 16,
+             _("Quanti rsync insieme. Su LAN veloce 3-4 sfruttano più core per la cifratura SSH. Con una sola "
+               "cartella grande attiva anche «Dividi le cartelle»."), col1)
+        check(_("&Dividi le cartelle in sottocartelle parallele"), "split_dirs",
+              _("Ogni sottocartella diventa un trasferimento a sé (più grandi prima), così i rsync simultanei "
+                "lavorano davvero in parallelo"), col1)
+        bw = QLineEdit(o.bwlimit)
+        bw.setPlaceholderText(_("nessun limite"))
+        bw.setMaximumWidth(220)
+        bw.editingFinished.connect(lambda: self._set_bw(bw))
+        form_row(col1, _("&Limite di banda"), bw,
+                 _("Limite di banda per ogni rsync: numero in KiB/s o con suffisso K/M/G (es. 20M). Utile per non "
+                   "saturare la rete o il disco della VM in produzione"))
+        check(_("&Compressione (zstd/lz4 se disponibili)"), "compress",
+              _("Utile solo su linee lente (VPN, Internet). In LAN rallenta; foto e video non si comprimono"), col1)
+        check(_("Scansione completa prima di copiare (% &precisa)"), "full_scan",
+              _("--no-inc-recursive: la percentuale è precisa ma l'avvio è più lento con milioni di file"), col1)
+        check(_("Ripresa &accodando ai file parziali"), "append_verify",
+              _("--append-verify: per file enormi (VM, video) riprende in coda e verifica alla fine"), col1)
+        check(_("Copia senza delta (LAN &veloce)"), "whole_file",
+              _("--whole-file: non calcola le differenze, conviene in LAN gigabit o più veloce"), col1)
+        check(_("Pre-alloca lo spazio dei file"), "preallocate",
+              _("--preallocate: meno frammentazione sul disco locale"), col1)
+        check(_("&Verifica a checksum al termine"), "verify_after",
+              _("Dopo la copia rilegge tutto su entrambi i lati e segnala i file diversi (sola lettura)"), col2)
+        check(_("Decidi cosa copiare con c&hecksum"), "checksum",
+              _("--checksum: confronta il contenuto invece di data+dimensione. Molto più lento"), col2)
+        check(_("Conserva permessi e proprietari (-a)"), "preserve",
+              _("Di solito non serve per un recupero: i file diventano tuoi con permessi standard"), col2)
+        check(_("Conserva ACL e attributi estesi"), "acls_xattrs",
+              _("-A -X: solo tra filesystem Linux che li supportano"), col2)
+        check(_("P&rova (non scrive nulla)"), "dry_run", _("--dry-run: mostra cosa verrebbe copiato"), col2)
+        spin(_("Tentati&vi in caso di errore"), "retries", 0, 100,
+             _("Quante volte riprovare dopo rete caduta, timeout o SSH interrotto"), col2)
+        spin(_("Attesa iniziale tra i tentativi"), "retry_wait", 1, 600,
+             _("Raddoppia a ogni tentativo, fino a 5 minuti"), col2, " s")
+        spin(_("Timeout di I/&O"), "timeout", 0, 3600,
+             _("--timeout: dopo quanti secondi senza dati la connessione si considera persa (0 = mai)"), col2, " s")
+        ex = QPlainTextEdit("\n".join(o.excludes))
+        ex.setMaximumHeight(80)
+        ex.setPlaceholderText(_("un pattern per riga, es. *.tmp"))
+        ex.setTabChangesFocus(True)
+        ex.textChanged.connect(lambda: self._set_opt("excludes", [x for x in ex.toPlainText().splitlines()
+                                                                   if x.strip()]))
+        lab = QLabel(_("&Esclusioni personalizzate"))
+        lab.setBuddy(ex)
+        a11y(ex, _("Esclusioni personalizzate"), _("Pattern da escludere (sintassi --exclude di rsync), uno per riga"))
+        grid.addWidget(lab, 1, 0)
+        grid.addWidget(ex, 2, 0)
+        extra = QLineEdit(o.extra_args)
+        extra.setPlaceholderText(_("opzioni rsync aggiuntive (esperti)"))
+        extra.editingFinished.connect(lambda: self._set_opt("extra_args", extra.text()))
+        lab2 = QLabel(_("Opzioni a&ggiuntive"))
+        lab2.setBuddy(extra)
+        a11y(extra, _("Opzioni aggiuntive"), _("Aggiunte in fondo al comando rsync, es. --max-size=10G"))
+        grid.addWidget(lab2, 1, 1)
+        grid.addWidget(extra, 2, 1, Qt.AlignmentFlag.AlignTop)
+        grid.setRowStretch(3, 1)
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setWidget(inner)
+        sa.setFrameShape(QFrame.Shape.NoFrame)
+        return sa
+
+    def _build_nc_tab(self) -> QWidget:
+        o = self.cfg.options
+        w = QWidget()
+        lay = QGridLayout(w)
+        lay.setContentsMargins(4, 8, 4, 4)
+        lay.setHorizontalSpacing(16)
+        left = QVBoxLayout()
+        row = QHBoxLayout()
+        self.nc_dir = QLineEdit()
+        self.nc_dir.setPlaceholderText(_("data directory (vuoto = rileva da config.php)"))
+        lab = QLabel(_("&Data directory"))
+        lab.setBuddy(self.nc_dir)
+        a11y(self.nc_dir, _("Data directory"), _("Data directory di Nextcloud. Vuoto: la cerco leggendo "
+                                                 "config/config.php nei percorsi più comuni"))
+        row.addWidget(lab)
+        row.addWidget(self.nc_dir, 1)
+        row.addWidget(push_button(_("Rileva"), _("Trova data directory e utenti, e controlla se è attiva la "
+                                                 "cifratura lato server"), self.nc_detect, "cloud", primary=True))
+        left.addLayout(row)
+        self.nc_users = QListWidget()
+        a11y(self.nc_users, _("Utenti Nextcloud"), _("Spunta gli utenti da scaricare (barra spaziatrice)"))
+        left.addWidget(self.nc_users, 1)
+        self.nc_notes = muted_label(_("Collegati e premi «Rileva»."))
+        self.nc_notes.setTextFormat(Qt.TextFormat.RichText)
+        left.addWidget(self.nc_notes)
+        lay.addLayout(left, 0, 0)
+        right = QVBoxLayout()
+        self.nc_preset = QCheckBox(_("Escludi anteprime, cache e upload incompleti"))
+        self.nc_preset.setChecked(o.nc_preset)
+        a11y(self.nc_preset, self.nc_preset.text(), _("Salta appdata_*, <utente>/cache, <utente>/uploads e i file "
+                                                      "*.part: sono rigenerabili o temporanei e spesso pesano "
+                                                      "decine di GB"))
+        self.nc_preset.toggled.connect(lambda v: self._set_opt("nc_preset", v))
+        self.nc_versions = QCheckBox(_("Includi le versioni precedenti (files_versions)"))
+        self.nc_versions.setChecked(not o.nc_skip_versions)
+        self.nc_versions.toggled.connect(lambda v: self._set_opt("nc_skip_versions", not v))
+        self.nc_trash = QCheckBox(_("Includi il cestino (files_trashbin)"))
+        self.nc_trash.setChecked(not o.nc_skip_trash)
+        self.nc_trash.toggled.connect(lambda v: self._set_opt("nc_skip_trash", not v))
+        self.nc_group = QCheckBox(_("Includi le Group folders"))
+        self.nc_group.setChecked(True)
+        for cb in (self.nc_preset, self.nc_versions, self.nc_trash, self.nc_group):
+            cb.setAccessibleName(cb.text())
+            right.addWidget(cb)
+        right.addWidget(push_button(_("Scarica gli utenti spuntati"),
+                                    _("Scarica gli utenti spuntati in <cartella locale>/nextcloud-<host>/<utente>"),
+                                    self.nc_download_users, "download", primary=True))
+        right.addSpacing(8)
+        _mc, ml = card(right)
+        ml.addWidget(QLabel(_("<b>Modalità manutenzione</b> (blocca gli utenti: copia coerente)")))
+        self.nc_occ = QLineEdit()
+        self.nc_occ.setPlaceholderText("sudo -n -u www-data php /var/www/nextcloud/occ")
+        a11y(self.nc_occ, _("Comando occ"), _("Comando occ sulla VM. Docker: docker exec -u www-data nextcloud php "
+                                              "occ ; Snap: sudo -n nextcloud.occ"))
+        self.nc_occ.editingFinished.connect(self._nc_occ_changed)
+        ml.addWidget(self.nc_occ)
+        mrow = QHBoxLayout()
+        mrow.addWidget(push_button(_("Attiva"), _("occ maintenance:mode --on"),
+                                   lambda: self.nc_set_maintenance(True), "shield"))
+        mrow.addWidget(push_button(_("Disattiva"), _("occ maintenance:mode --off"),
+                                   lambda: self.nc_set_maintenance(False), "power"))
+        ml.addLayout(mrow)
+        self.nc_auto_maint = QCheckBox(_("Attivala all'avvio della coda e disattivala alla fine"))
+        self.nc_auto_maint.setChecked(self.cfg.nc_maintenance_during_queue)
+        self.nc_auto_maint.setAccessibleName(self.nc_auto_maint.text())
+        self.nc_auto_maint.toggled.connect(lambda v: setattr(self.cfg, "nc_maintenance_during_queue", v))
+        ml.addWidget(self.nc_auto_maint)
+        right.addStretch(1)
+        lay.addLayout(right, 0, 1)
+        lay.setColumnStretch(0, 3)
+        lay.setColumnStretch(1, 2)
+        return w
+
+    def _shortcuts(self) -> None:
+        def sc(seq: QKeySequence | str, fn: Callable[[], Any], widget: QWidget | None = None) -> None:
+            a = QAction(widget or self)
+            a.setShortcut(QKeySequence(seq))
+            a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut if widget else Qt.ShortcutContext.WindowShortcut)
+            a.triggered.connect(lambda _c=False: fn())
+            (widget or self).addAction(a)
+
+        sc("Ctrl+D", lambda: self.download(self.remote_pane.selected_paths(), ""))
+        sc("F5", self.remote_pane.refresh)
+        sc("Ctrl+L", lambda: (self.remote_pane.path.setFocus(), self.remote_pane.path.selectAll()))
+        sc(QKeySequence(Qt.Key.Key_Backspace), self.remote_pane.go_up, self.remote_pane.view)
+        sc(QKeySequence(Qt.Key.Key_Backspace), self.local_pane.go_up, self.local_pane.view)
+        sc("Alt+1", self.remote_pane.view.setFocus)
+        sc("Alt+2", self.local_pane.view.setFocus)
+        sc("Alt+3", self.queue_view.setFocus)
+
+    def _tab_order(self) -> None:
+        order = [self.btn_sites, self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_pass,
+                 self.q_sudo, self.btn_connect, self.remote_pane.btn_up, self.remote_pane.btn_home,
+                 self.remote_pane.btn_refresh, self.remote_pane.path, self.remote_pane.btn_nc,
+                 self.remote_pane.view, self.btn_dl, self.local_pane.btn_up, self.local_pane.path,
+                 self.local_pane.view, self.tabs]
+        for a, b in zip(order, order[1:]):
+            QWidget.setTabOrder(a, b)
+
+    # -- utilità ----------------------------------------------------------- #
+    def log(self, text: str) -> None:
+        self.log_view.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def error(self, title: str, msg: str) -> None:
+        sep = "\n\n" + _("Dettagli:")
+        self.log(_("ERRORE - {title}: {msg}", title=title, msg=msg.splitlines()[0] if msg else ""))
+        box = QMessageBox(QMessageBox.Icon.Warning, title, msg.split(sep)[0], parent=self)
+        if sep in msg:
+            box.setDetailedText(msg.split(sep, 1)[1].strip())
+        box.exec()
+
+    def status(self, text: str, ms: int = 6000) -> None:
+        self.statusBar().showMessage(text, ms)
+        announce(self.statusBar(), text)
+
+    def fade(self, widget: QWidget) -> None:
+        if not self.cfg.animations:
+            return
+        eff = QGraphicsOpacityEffect(widget)
+        widget.setGraphicsEffect(eff)
+        an = QPropertyAnimation(eff, b"opacity", self)
+        an.setDuration(180)
+        an.setStartValue(0.35)
+        an.setEndValue(1.0)
+        an.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def cleanup() -> None:
+            widget.setGraphicsEffect(None)
+            if an in self._anims:
+                self._anims.remove(an)
+
+        an.finished.connect(cleanup)
+        self._anims.append(an)
+        an.start()
+
+    def save_config(self) -> None:
+        try:
+            self.cfg.save()
+        except OSError as exc:
+            self.log(_("Impossibile salvare la configurazione: {err}", err=exc))
+
+    def _set_opt(self, attr: str, value: Any) -> None:
+        setattr(self.cfg.options, attr, value)
+        self.save_config()
+
+    def _set_bw(self, edit: QLineEdit) -> None:
+        try:
+            self._set_opt("bwlimit", core.check_bwlimit(edit.text()))
+        except RsyncDlError as exc:
+            self.error(_("Limite di banda"), str(exc))
+            edit.setText(self.cfg.options.bwlimit)
+
+    def set_theme(self, key: str) -> None:
+        self.cfg.theme = key
+        self.colors = theme.apply(QApplication.instance(), key)  # type: ignore[arg-type]
+        ICONS.recolor(self.colors)
+        self.remote_pane.recolor()
+        self.local_pane.recolor()
+        self.save_config()
+
+    def set_language(self, key: str) -> None:
+        self.cfg.language = key
+        self.save_config()
+        if self.queue.busy():
+            QMessageBox.information(self, APP_NAME, _("La lingua cambierà al prossimo avvio."))
+            return
+        ans = QMessageBox.question(self, APP_NAME, _("La lingua cambierà al prossimo avvio. Riavviare ora?"))
+        if ans == QMessageBox.StandardButton.Yes:
+            self.restart()
+
+    def restart(self) -> None:
+        if getattr(sys, "frozen", False):
+            prog, args = sys.executable, ["--restarted"]
+        else:
+            prog, args = sys.executable, ["-m", "rsyncdl.gui", "--restarted"]
+        self.close()
+        if self.isVisible():  # chiusura annullata dall'utente
+            return
+        QProcess.startDetached(prog, args)
+        QApplication.quit()
+
+    def _toggle_anim(self, on: bool) -> None:
+        self.cfg.animations = on
+        self.save_config()
+
+    def reload_profiles(self) -> None:
+        cur = self.q_profile.currentText()
+        self.q_profile.blockSignals(True)
+        self.q_profile.clear()
+        self.q_profile.addItem(_("(connessione rapida)"))
+        for p in self.cfg.profiles:
+            self.q_profile.addItem(ICONS.get("server"), p.name)
+        idx = self.q_profile.findText(cur or self.cfg.last_profile)
+        self.q_profile.setCurrentIndex(max(0, idx))
+        self.q_profile.blockSignals(False)
+        if idx > 0:
+            self._profile_chosen(idx)
+
+    def _profile_chosen(self, idx: int) -> None:
+        if idx <= 0:
+            return
+        p = self.cfg.find_profile(self.q_profile.itemText(idx))
+        if p:
+            self.q_host.setText(p.host)
+            self.q_user.setText(p.user)
+            self.q_port.setValue(int(p.port or 22))
+            self.q_key.setText(p.identity)
+            self.q_sudo.setChecked(p.use_sudo)
+            self.nc_dir.setText(p.nc_datadir)
+            self.nc_occ.setText(p.nc_occ)
+
+    def _current_profile(self) -> Profile:
+        base = self.cfg.find_profile(self.q_profile.currentText()) if self.q_profile.currentIndex() > 0 else None
+        p = Profile.from_dict(base.to_dict()) if base else Profile()
+        p.host = self.q_host.text().strip()
+        p.user = self.q_user.text().strip()
+        p.port = self.q_port.value()
+        p.identity = self.q_key.text().strip()
+        p.use_sudo = self.q_sudo.isChecked()
+        p.password = self.q_pass.text()
+        if self.nc_dir.text().strip():
+            p.nc_datadir = self.nc_dir.text().strip()
+        if self.nc_occ.text().strip():
+            p.nc_occ = self.nc_occ.text().strip()
+        p.name = p.name or p.host
+        return p
+
+    def _selected_jobs(self) -> list[TransferJob]:
+        rows = sorted({i.row() for i in self.queue_view.selectionModel().selectedRows()})
+        return [self.queue.model.jobs[r] for r in rows if r < len(self.queue.model.jobs)]
+
+    def _open_job_log(self) -> None:
+        jobs = self._selected_jobs()
+        if jobs and jobs[0].result and jobs[0].result.log_path and os.path.exists(jobs[0].result.log_path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(jobs[0].result.log_path))
+        else:
+            self.status(_("Nessun log per l'elemento selezionato (non ancora avviato?)"))
+
+    def _update_global_progress(self) -> None:
+        jobs = [j for j in self.queue.model.jobs if j.status != "cancelled"]
+        if not any(j.status in ("running", "retrying", "queued") for j in jobs):
+            self.global_bar.hide()
+            self.global_label.setText("")
+            return
+        weights = [(j.size_hint or 1) for j in jobs]
+        done = sum(w * (100 if j.status in ("done", "warning") else j.progress.percent) for w, j in zip(weights, jobs))
+        pct = int(done / max(1, sum(weights)))
+        self.global_bar.setValue(pct)
+        self.global_label.setText(_("Coda: {pct}%", pct=pct))
+        self.global_bar.show()
+
+    # -- backend e connessione --------------------------------------------- #
+    def _init_backend(self) -> None:
+        def found(b: core.Backend) -> None:
+            self.backend = b
+            self.log(_("rsync locale: {ver} [{kind}] {label}", ver=b.version_text, kind=b.kind, label=b.label))
+            self.q_pass.setEnabled(b.supports_password)
+            if not b.supports_password:
+                self.q_pass.setPlaceholderText(_("solo chiavi SSH"))
+
+        def missing(msg: str) -> None:
+            self.backend = None
+            self.error(_("rsync non disponibile"), msg)
+
+        run_bg(lambda: core.pick_backend(self.cfg), found, missing)
+
+    def open_backend_dialog(self) -> None:
+        d = BackendDialog(self)
+        if d.exec() == QDialog.DialogCode.Accepted:
+            self.cfg.backend_kind = d.kind.currentData() or ""
+            self.cfg.custom_rsync = d.rsync.text().strip()
+            self.cfg.custom_ssh = d.ssh.text().strip()
+            self.save_config()
+            self._init_backend()
+
+    def open_site_manager(self) -> None:
+        d = SiteManager(self)
+        if d.exec() == QDialog.DialogCode.Accepted and d.chosen:
+            idx = self.q_profile.findText(d.chosen.name)
+            if idx > 0:
+                self.q_profile.setCurrentIndex(idx)
+                self._profile_chosen(idx)
+            if self.ctx:
+                self.disconnect_vm()
+            self.connect_vm()
+
+    def toggle_connection(self) -> None:
+        if self.ctx:
+            self.disconnect_vm()
+        else:
+            self.connect_vm()
+
+    def _set_connect_button(self, connected: bool) -> None:
+        self.btn_connect.setText(_("Disconnetti") if connected else _("Connetti"))
+        self.btn_connect.setAccessibleName(self.btn_connect.text())
+        ICONS.set(self.btn_connect, "power" if connected else "plug", "accent_text")
+
+    def connect_vm(self) -> None:
+        if self.backend is None:
+            self.error(_("rsync non disponibile"), core.backend_help())
+            return
+        prof = self._current_profile()
+        try:
+            prof.validate()
+            ctx = SshContext(prof, self.backend)
+        except RsyncDlError as exc:
+            self.error(_("Connessione"), str(exc))
+            return
+        self.btn_connect.setEnabled(False)
+        self.btn_connect.setText(_("Connessione…"))
+        self.conn_label.setText("… " + prof.host)
+        self.remote_pane.busy.show()
+
+        def ok(info: core.ConnectionInfo) -> None:
+            self.ctx = ctx
+            self.remote_home = info.home or "/"
+            self.btn_connect.setEnabled(True)
+            self._set_connect_button(True)
+            label = prof.userhost + (" (sudo)" if prof.use_sudo else "")
+            self.conn_label.setText("● " + label)
+            self.log(_("Connesso a {host}. rsync remoto: {ver}", host=prof.userhost, ver=info.remote_rsync))
+            self.status(_("Connesso a {host}", host=prof.userhost))
+            self.cfg.last_profile = self.q_profile.currentText() if self.q_profile.currentIndex() > 0 else ""
+            self.save_config()
+            for w in (self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_pass, self.q_sudo):
+                w.setEnabled(False)
+            self.remote_pane.set_connected(True, label)
+            self.remote_pane.navigate(prof.remote_start or prof.nc_datadir or self.remote_home)
+            self.remote_pane.view.setFocus()
+
+        def fail(msg: str) -> None:
+            ctx.close()
+            self.btn_connect.setEnabled(True)
+            self._set_connect_button(False)
+            self.conn_label.setText("○ " + _("Non connesso"))
+            self.remote_pane.busy.hide()
+            self.error(_("Connessione non riuscita"), msg)
+
+        run_bg(lambda: core.test_connection(ctx), ok, fail)
+
+    def disconnect_vm(self) -> None:
+        if self.queue.busy():
+            if QMessageBox.question(self, _("Disconnetti"), _("Ci sono trasferimenti in corso: metterli in pausa e "
+                                                              "disconnettersi?")) != QMessageBox.StandardButton.Yes:
+                return
+            self.queue.stop_all()
+        self._maintenance_off_sync()
+        if self.ctx:
+            ctx = self.ctx
+            self.ctx = None
+            threading.Thread(target=ctx.close, daemon=True).start()
+        self.remote_pane.set_connected(False)
+        self._set_connect_button(False)
+        self.conn_label.setText("○ " + _("Non connesso"))
+        for w in (self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_sudo):
+            w.setEnabled(True)
+        self.q_pass.setEnabled(bool(self.backend and self.backend.supports_password))
+        self.log(_("Disconnesso."))
+        self.status(_("Disconnesso."))
+
+    # -- download ---------------------------------------------------------- #
+    def download(self, paths: list[str], dest: str) -> None:
+        ctx = self.ctx
+        if not ctx:
+            self.error(_("Download"), _("Collegati prima alla VM."))
+            return
+        if not paths:
+            self.status(_("Seleziona prima file o cartelle nel pannello remoto."))
+            return
+        dest = dest or self.local_pane.cwd()
+        known = dict(self.remote_pane.entries)
+        opts = self.cfg.options
+        self.tabs.setCurrentIndex(0)
+        for p in paths:
+            e = known.get(p)
+            is_dir = e.is_dir if e else True
+            if is_dir and opts.split_dirs and opts.parallel > 1:
+                self.log(_("Divido {path} in sottocartelle…", path=p))
+                snap = TransferOptions.from_dict(opts.to_dict())
+                run_bg(lambda p=p, snap=snap: core.split_job(ctx, p, dest,
+                                                             core.scan_tree(ctx, p, self._filters_for(p)), snap),
+                       self._enqueue, lambda m: self.error(_("Divisione cartella"), m))
+            else:
+                job = TransferJob([p], dest, size_hint=None if is_dir else (e.size if e else None))
+                self._enqueue([job], scan=is_dir)
+        self.status(_("1 elemento aggiunto alla coda") if len(paths) == 1
+                    else _("{n} elementi aggiunti alla coda", n=len(paths)))
+
+    def _filters_for(self, path: str) -> list[str]:
+        ctx = self.ctx
+        if not ctx:
+            return []
+        rules = core.nc_excludes_for(path, ctx.profile.nc_datadir, self.cfg.options, contents=True)
+        return [f"--exclude={r}" for r in rules] + [f"--exclude={x}" for x in self.cfg.options.excludes]
+
+    def _enqueue(self, jobs: list[TransferJob], scan: bool = False) -> None:
+        if not jobs:
+            return
+        self.queue.add(jobs)
+        for j in jobs:
+            self.log(_("In coda: {src} -> {dst}", src=", ".join(j.sources), dst=j.dest_dir))
+        ctx = self.ctx
+        if scan and ctx:
+            for j in jobs:
+                src = j.sources[0]
+                run_bg(lambda src=src: core.scan_tree(ctx, src, self._filters_for(src)),
+                       lambda res, j=j: self._sized(j, res.total_bytes),
+                       lambda m, j=j: self.log(_("[{label}] dimensione non calcolata: {err}", label=j.label,
+                                                 err=m.splitlines()[0])))
+        else:
+            self._check_space()
+
+    def _sized(self, job: TransferJob, size: int) -> None:
+        job.size_hint = size
+        self.queue.model.refresh(job.id)
+        self._check_space()
+
+    def _check_space(self) -> None:
+        pending: dict[str, int] = {}
+        for j in self.queue.model.jobs:
+            if j.status in ("queued", "running", "retrying", "paused") and j.size_hint:
+                pending[j.dest_dir] = pending.get(j.dest_dir, 0) + int(j.size_hint * (100 - j.progress.percent) / 100)
+        for d, need in pending.items():
+            msg = core.check_free_space(d, need)
+            if msg and d not in self._space_warned:
+                self._space_warned.add(d)
+                self.error(_("Spazio su disco"), msg)
+
+    def compute_size(self, paths: list[str]) -> None:
+        ctx = self.ctx
+        if not ctx:
+            return
+        self.status(_("Calcolo della dimensione in corso…"), 0)
+
+        def work() -> list[tuple[str, core.ScanResult]]:
+            return [(p, core.scan_tree(ctx, p, self._filters_for(p))) for p in paths]
+
+        def done(results: list[tuple[str, core.ScanResult]]) -> None:
+            total = sum(r.total_bytes for _p, r in results)
+            files = sum(r.files for _p, r in results)
+            lines = [_("{path}: {size} in {files} file", path=p, size=human_size(r.total_bytes), files=r.files)
+                     for p, r in results]
+            self.log(_("Dimensione: ") + "; ".join(lines))
+            self.status(_("Totale: {size} in {files} file (esclusioni attive applicate)", size=human_size(total),
+                          files=files), 15000)
+            QMessageBox.information(self, _("Dimensione"), "\n".join(lines) + "\n\n"
+                                    + _("Totale: {size}", size=human_size(total)))
+
+        run_bg(work, done, lambda m: self.error(_("Dimensione"), m))
+
+    def _queue_finished(self) -> None:
+        self._update_global_progress()
+        jobs = [j for j in self.queue.model.jobs if j.status in ("done", "warning") and not j.verified]
+
+        def maint_off() -> None:
+            if self.maintenance_on and self.ctx:
+                self.nc_set_maintenance(False)
+
+        failed = [j for j in self.queue.model.jobs if j.status == "failed"]
+        if failed:
+            self.log(_("Coda terminata: {n} trasferimenti falliti. Seleziona e premi Riprendi per ritentare.",
+                       n=len(failed)))
+        opts = self.cfg.options
+        if jobs and opts.verify_after and not opts.dry_run and self.ctx:
+            ctx = self.ctx
+            snap = TransferOptions.from_dict(opts.to_dict())
+            self.log(_("Verifica a checksum di {n} trasferimenti (rilegge i dati, può richiedere tempo)…",
+                       n=len(jobs)))
+            self.status(_("Verifica a checksum in corso…"), 0)
+
+            def work() -> list[tuple[TransferJob, int]]:
+                return [(j, j.verify(ctx, snap, on_line=lambda jj, s: self.queue.logLine.emit(f"[{jj.label}] {s}"))[0])
+                        for j in jobs]
+
+            def done(res: list[tuple[TransferJob, int]]) -> None:
+                bad = [(j, n) for j, n in res if n]
+                maint_off()
+                if bad:
+                    msg = "\n".join(_("{label}: {n} file diversi o mancanti", label=j.label, n=n) for j, n in bad)
+                    self.error(_("Verifica"), msg + "\n\n" + _("Seleziona gli elementi e premi Riprendi per "
+                                                               "riallinearli."))
+                else:
+                    self.log(_("Verifica completata: tutti i file coincidono ✔"))
+                    self.status(_("Tutto scaricato e verificato ✔"), 0)
+                QApplication.alert(self)
+
+            def vfail(m: str) -> None:
+                maint_off()
+                self.error(_("Verifica"), m)
+
+            run_bg(work, done, vfail)
+        else:
+            maint_off()
+            if jobs:
+                self.status(_("Coda completata ✔"), 0)
+                QApplication.alert(self)
+
+    # -- Nextcloud --------------------------------------------------------- #
+    def nc_detect(self) -> None:
+        ctx = self.ctx
+        if not ctx:
+            self.error("Nextcloud", _("Collegati prima alla VM."))
+            return
+        self.nc_notes.setText(_("Ricerca in corso…"))
+
+        def done(info: core.NextcloudInfo) -> None:
+            ctx.profile.nc_datadir = info.datadir
+            self.nc_dir.setText(info.datadir)
+            self.nc_users.clear()
+            for u in info.users:
+                it = QListWidgetItem(ICONS.get("folder", "accent"), u)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked)
+                self.nc_users.addItem(it)
+            self.nc_group.setEnabled(info.has_groupfolders)
+            self.nc_group.setChecked(info.has_groupfolders)
+            warn_prefix = _("ATTENZIONE")
+            notes = "<br>".join(f"<span style='color:{self.colors['err']}'><b>⚠ {n}</b></span>"
+                                if n.startswith(warn_prefix) else n for n in info.notes)
+            self.nc_notes.setText(_("Data directory: <b>{path}</b> - {n} utenti", path=info.datadir,
+                                    n=len(info.users)) + "<br>" + notes)
+            self.remote_pane.btn_nc.setEnabled(True)
+            self.status(_("Nextcloud: {n} utenti trovati", n=len(info.users)))
+            prof = self.cfg.find_profile(ctx.profile.name)
+            if prof and prof.nc_datadir != info.datadir:
+                prof.nc_datadir = info.datadir
+                self.save_config()
+            if info.encryption_suspected:
+                self.error(_("Nextcloud: cifratura lato server"),
+                           next((n for n in info.notes if n.startswith(warn_prefix)), ""))
+
+        def fail(msg: str) -> None:
+            self.nc_notes.setText(msg.replace("\n", "<br>"))
+            self.error("Nextcloud", msg)
+
+        hint = self.nc_dir.text().strip()
+        run_bg(lambda: core.nc_discover(ctx, hint), done, fail)
+
+    def nc_download_users(self) -> None:
+        ctx = self.ctx
+        if not ctx or not ctx.profile.nc_datadir:
+            self.error("Nextcloud", _("Collegati e premi prima «Rileva»."))
+            return
+        users = [self.nc_users.item(i).text() for i in range(self.nc_users.count())
+                 if self.nc_users.item(i).checkState() == Qt.CheckState.Checked]
+        paths = [posixpath.join(ctx.profile.nc_datadir, u) for u in users]
+        if self.nc_group.isChecked() and self.nc_group.isEnabled():
+            paths.append(posixpath.join(ctx.profile.nc_datadir, "__groupfolders"))
+        if not paths:
+            self.status(_("Nessun utente spuntato."))
+            return
+        safe_host = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in ctx.profile.host)
+        self.download(paths, os.path.join(self.local_pane.cwd(), f"nextcloud-{safe_host}"))
+
+    def _nc_occ_changed(self) -> None:
+        if self.ctx:
+            self.ctx.profile.nc_occ = self.nc_occ.text().strip()
+        prof = self.cfg.find_profile(self.q_profile.currentText())
+        if prof:
+            prof.nc_occ = self.nc_occ.text().strip()
+            self.save_config()
+
+    def nc_set_maintenance(self, on: bool, then: Callable[[], None] | None = None,
+                           on_fail: Callable[[], None] | None = None) -> None:
+        ctx = self.ctx
+        if not ctx:
+            self.error("Nextcloud", _("Collegati prima alla VM."))
+            return
+        ctx.profile.nc_occ = self.nc_occ.text().strip() or ctx.profile.nc_occ
+
+        def done(out: str) -> None:
+            self.maintenance_on = on
+            self.log(_("Manutenzione attivata: {out}", out=out) if on
+                     else _("Manutenzione disattivata: {out}", out=out))
+            self.status(_("Nextcloud: manutenzione ATTIVA") if on else _("Nextcloud: manutenzione disattivata"), 0)
+            if then:
+                then()
+
+        def fail(m: str) -> None:
+            self.error(_("Manutenzione"), m)
+            if on_fail:
+                on_fail()
+
+        run_bg(lambda: core.nc_maintenance(ctx, on), done, fail)
+
+    def _maintenance_off_sync(self) -> None:
+        if self.maintenance_on and self.ctx:
+            try:
+                self.log(_("Disattivo la manutenzione: {out}", out=core.nc_maintenance(self.ctx, False)))
+                self.maintenance_on = False
+            except RsyncDlError as exc:
+                self.error(_("Manutenzione"), _("Impossibile disattivarla: {err}", err=exc))
+
+    # -- aiuto e chiusura ---------------------------------------------------- #
+    def show_help(self) -> None:
+        d = QDialog(self)
+        d.setWindowTitle(_("Guida rapida"))
+        d.resize(720, 600)
+        lay = QVBoxLayout(d)
+        lay.setContentsMargins(14, 14, 14, 14)
+        t = QTextBrowser()
+        t.setOpenExternalLinks(True)
+        t.setHtml(HELP_HTML_EN if i18n.get_language() == "en" else HELP_HTML_IT)
+        a11y(t, _("Guida rapida"))
+        lay.addWidget(t)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        d.exec()
+
+    def closeEvent(self, e) -> None:
+        if self.queue.busy():
+            ans = QMessageBox.question(self, _("Uscire?"), _("Ci sono trasferimenti in corso. Metterli in pausa e "
+                                                             "uscire? Al prossimo avvio basta riaccodarli: rsync "
+                                                             "riprende dai parziali."))
+            if ans != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.queue.stop_all()
+            self.queue.pool.waitForDone(20000)
+        self._maintenance_off_sync()
+        if self.ctx:
+            self.ctx.close()
+        self.save_config()
+        e.accept()
+
+
+HELP_HTML_IT = """
+<h2>Come si usa</h2>
+<ol>
+<li><b>Connetti</b>: host, utente e chiave SSH nella barra in alto, oppure un sito salvato (Ctrl+S).
+Per i dati di Nextcloud (di <code>www-data</code>) spunta <b>Usa sudo</b>.</li>
+<li>A <b>sinistra</b> c'è la VM: naviga con Invio o doppio clic, Backspace per salire, Ctrl+L per scrivere un
+percorso.</li>
+<li>A <b>destra</b> scegli la cartella locale di destinazione.</li>
+<li>Trascina file e cartelle da sinistra a destra, oppure premi <b>Ctrl+D</b> o il pulsante «Scarica ▶».</li>
+</ol>
+<h3>Tastiera</h3>
+<p>Alt+1 pannello remoto, Alt+2 pannello locale, Alt+3 coda; F5 aggiorna; Maiusc+F10 menu contestuale;
+Alt+lettera sottolineata per andare a un campo; F1 questa guida.</p>
+<h3>Ripresa e affidabilità</h3>
+<p>I download interrotti (rete, VM riavviata, pausa, chiusura del programma) riprendono dal punto in cui
+erano: i file parziali restano in <code>.rsync-partial</code> nella destinazione. In caso di errore di rete
+si ritenta da soli, con attesa crescente. Alla fine una verifica a checksum controlla ogni file.</p>
+<h3>Velocità</h3>
+<ul>
+<li>LAN gigabit o più: «Copia senza delta», cifrario <code>aes128-gcm@openssh.com</code> nel sito,
+3-4 trasferimenti simultanei con «Dividi le cartelle».</li>
+<li>Internet/VPN lenta: compressione e, se serve, un limite di banda.</li>
+</ul>
+<h3>Nextcloud</h3>
+<p>Nella scheda Nextcloud premi «Rileva»: trova la data directory leggendo <code>config.php</code>, elenca
+gli utenti e avvisa se è attiva la cifratura lato server (in quel caso i file sul disco sono cifrati).
+Il preset salta anteprime (<code>appdata_*</code>), cache e upload incompleti. Per una copia coerente
+attiva la modalità manutenzione durante la coda.</p>
+<h3>sudo senza password (sulla VM)</h3>
+<p>Crea la regola con <code>sudo visudo -f /etc/sudoers.d/rsyncdl</code>:<br>
+<code>tuoutente ALL=(root) NOPASSWD: /usr/bin/rsync</code><br>
+Toglila quando hai finito il recupero.</p>
+"""
+
+HELP_HTML_EN = """
+<h2>How to use it</h2>
+<ol>
+<li><b>Connect</b>: host, user and SSH key in the top bar, or a saved site (Ctrl+S).
+For Nextcloud data (owned by <code>www-data</code>) tick <b>Use sudo</b>.</li>
+<li>The VM is on the <b>left</b>: browse with Enter or double-click, Backspace to go up, Ctrl+L to type a
+path.</li>
+<li>On the <b>right</b> pick the local destination folder.</li>
+<li>Drag files and folders from left to right, or press <b>Ctrl+D</b> or the «Download ▶» button.</li>
+</ol>
+<h3>Keyboard</h3>
+<p>Alt+1 remote pane, Alt+2 local pane, Alt+3 queue; F5 refresh; Shift+F10 context menu;
+Alt+underlined letter to jump to a field; F1 this guide.</p>
+<h3>Resume and reliability</h3>
+<p>Interrupted downloads (network, VM reboot, pause, app closed) resume where they stopped: partial files
+are kept in <code>.rsync-partial</code> inside the destination. Network errors are retried automatically
+with growing waits. At the end a checksum pass verifies every file.</p>
+<h3>Speed</h3>
+<ul>
+<li>Gigabit LAN or faster: «Copy without delta», cipher <code>aes128-gcm@openssh.com</code> in the site,
+3-4 simultaneous transfers with «Split folders».</li>
+<li>Slow Internet/VPN: compression and, if needed, a bandwidth limit.</li>
+</ul>
+<h3>Nextcloud</h3>
+<p>In the Nextcloud tab press «Detect»: it finds the data directory by reading <code>config.php</code>, lists
+the users and warns if server-side encryption is enabled (files on disk are then encrypted).
+The preset skips previews (<code>appdata_*</code>), caches and incomplete uploads. For a consistent copy
+enable maintenance mode while the queue runs.</p>
+<h3>Passwordless sudo (on the VM)</h3>
+<p>Create the rule with <code>sudo visudo -f /etc/sudoers.d/rsyncdl</code>:<br>
+<code>youruser ALL=(root) NOPASSWD: /usr/bin/rsync</code><br>
+Remove it when the recovery is done.</p>
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Avvio                                                                         #
+# --------------------------------------------------------------------------- #
+def _single_instance(app: QApplication, restarted: bool) -> QLocalServer | None:
+    """Restituisce None se un'altra istanza è già aperta (e la porta in primo piano)."""
+    name = f"{core.APP_ID}-{os.environ.get('USER') or os.environ.get('USERNAME') or 'user'}"
+    if not restarted:
+        sock = QLocalSocket()
+        sock.connectToServer(name)
+        if sock.waitForConnected(300):
+            sock.write(b"show")
+            sock.flush()
+            sock.waitForBytesWritten(300)
+            sock.disconnectFromServer()
+            return None
+    QLocalServer.removeServer(name)  # socket orfano dopo un crash o un riavvio
+    server = QLocalServer(app)
+    server.listen(name)
+    return server
+
+
+def export_icons(out_dir: str) -> int:
+    """Genera icon.png (256), icon.ico e icon.icns per le build. Usato da build.ps1/build.sh."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = QApplication.instance() or QApplication([])
+    ic = app_icon()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    pm = ic.pixmap(256, 256)
+    ok = pm.save(str(out / "icon.png"), "PNG") and pm.save(str(out / "icon.ico"), "ICO")
+    pm.toImage().save(str(out / "icon.icns"), "ICNS")
+    for s in (16, 24, 32, 48, 64, 128):
+        ic.pixmap(s, s).save(str(out / f"icon-{s}.png"), "PNG")
+    return 0 if ok else 1
+
+
+def selftest() -> int:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    if app_icon().isNull() or app_icon().pixmap(32, 32).isNull():
+        print("selftest: icon missing", file=sys.stderr)
+        return 1
+    for lang in ("it", "en"):
+        i18n.set_language(lang)
+        install_translator(app)  # type: ignore[arg-type]
+        w = MainWindow(AppConfig())
+        w.close()
+    print(f"selftest ok: {APP_NAME} {__version__}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--version" in argv:
+        print(f"{APP_NAME} {__version__} ({__build_date__})")
+        return 0
+    if "--selftest" in argv:
+        return selftest()
+    if "--export-icons" in argv:
+        i = argv.index("--export-icons")
+        return export_icons(argv[i + 1] if i + 1 < len(argv) else "build/icons")
+    set_windows_app_id()
+    install_excepthooks()
+    cfg = AppConfig.load()
+    i18n.set_language(cfg.language)
+    QApplication.setApplicationName(APP_NAME)
+    QApplication.setApplicationVersion(__version__)
+    QApplication.setOrganizationName(APP_NAME)
+    app = QApplication(sys.argv[:1])
+    app.setWindowIcon(app_icon())
+    install_translator(app)
+    server = _single_instance(app, "--restarted" in argv)
+    if server is None:
+        return 0
+    win = MainWindow(cfg)
+
+    def bring_front() -> None:
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.close()
+        win.showNormal()
+        win.raise_()
+        win.activateWindow()
+
+    server.newConnection.connect(bring_front)
+    app.styleHints().colorSchemeChanged.connect(
+        lambda _s: win.set_theme("system") if win.cfg.theme == "system" else None)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

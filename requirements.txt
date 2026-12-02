@@ -1,0 +1,3 @@
+# Dipendenze dirette. Il motore e la CLI usano solo la libreria standard di Python:
+# PySide6 serve solo per l'interfaccia grafica (Essentials basta: QtWidgets, QtNetwork, QtSvg).
+PySide6-Essentials>=6.6,<7
