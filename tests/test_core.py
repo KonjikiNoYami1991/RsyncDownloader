@@ -1,0 +1,272 @@
+"""Test del motore. Quelli di integrazione usano rsync reale e un finto ssh (tests/fakessh.sh)
+che esegue il "comando remoto" in locale: si prova tutto il percorso rsync tranne la rete."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from rsyncdl import core
+from rsyncdl.core import (
+    Backend,
+    Profile,
+    SshContext,
+    TransferJob,
+    TransferOptions,
+    nc_excludes_for,
+    parse_list_line,
+    parse_progress,
+    unescape_rsync_name,
+    win_to_cygdrive,
+    win_to_msys,
+    win_to_wsl,
+)
+
+HERE = Path(__file__).resolve().parent
+FAKESSH = str(HERE / "fakessh.sh")
+HAVE_RSYNC = shutil.which("rsync") is not None and os.name != "nt"
+
+
+# ------------------------------------------------------------------ unit ---
+def test_windows_paths():
+    assert win_to_cygdrive(r"C:\Users\Mario Rossi\Dati") == "/cygdrive/c/Users/Mario Rossi/Dati"
+    assert win_to_cygdrive("D:\\") == "/cygdrive/d"
+    assert win_to_cygdrive(r"\\nas\share\x") == "//nas/share/x"
+    assert win_to_msys(r"E:\backup") == "/e/backup"
+    assert win_to_wsl(r"C:\a\b") == "/mnt/c/a/b"
+    with pytest.raises(core.RsyncDlError):
+        win_to_wsl(r"\\nas\share")
+
+
+def test_parse_list_line_and_escape():
+    assert parse_list_line("drwxr-xr-x        4096 2026/12/02 08:39:11 a b") == (
+        "drwxr-xr-x", 4096, "2026/12/02 08:39:11", "a b")
+    assert parse_list_line("-rw-r--r--      1,234,567 2026/12/02 08:39:11 f")[1] == 1234567
+    assert parse_list_line("receiving incremental file list") is None
+    assert unescape_rsync_name(r"new\#012line") == "new\nline"
+    assert unescape_rsync_name(r"caf\#303\#251") == "café"
+
+
+def test_parse_progress():
+    p = parse_progress("    557,580,288  21%   26.54MB/s    0:01:10 (xfr#3, to-chk=15/42)")
+    assert p and p.bytes_done == 557580288 and p.percent == 21 and p.speed == "26.54MB/s"
+    assert p.files_done == 3 and p.to_check == 15 and p.total_files == 42
+    p = parse_progress("  1.000.000 100%  1,00MB/s 0:00:01 (xfr#1, ir-chk=1000/1002)")
+    assert p and p.bytes_done == 1000000 and p.total_files == 1002
+    assert parse_progress("sent 1,234 bytes  received 5 bytes") is None
+
+
+def test_nextcloud_excludes():
+    o = TransferOptions(nc_skip_trash=True)
+    dd = "/var/ncdata"
+    r = nc_excludes_for("/var/ncdata", dd, o)
+    assert "/ncdata/appdata_*/" in r and "/ncdata/*/cache/" in r and "/ncdata/*/files_trashbin/" in r
+    r = nc_excludes_for("/var/ncdata/alice", dd, o)
+    assert "/alice/cache/" in r and "/alice/uploads/" in r and "/alice/files_trashbin/" in r
+    assert not any("appdata" in x for x in r)
+    r = nc_excludes_for("/var/ncdata/alice/files/Foto", dd, o)
+    assert r == list(core.NC_EXCLUDES_ANYWHERE)  # dentro files/ niente esclusioni di struttura
+    r = nc_excludes_for("/var/ncdata/alice", dd, o, contents=True)
+    assert "/cache/" in r
+    assert nc_excludes_for("/home/x", dd, o) == []
+    assert nc_excludes_for("/var/ncdata", dd, TransferOptions(nc_preset=False)) == []
+    # la cartella appdata stessa scaricata esplicitamente non si autoesclude
+    assert "/appdata_x/" not in nc_excludes_for("/var/ncdata/appdata_x", dd, o)
+
+
+def test_rsh_quoting_and_profile_roundtrip(tmp_path):
+    b = Backend("native", ["rsync"], ["ssh"], version=(3, 2, 7))
+    key = tmp_path / "my key"
+    key.write_text("x")
+    p = Profile(name="vm", host="10.0.0.5", user="admin", port=2222, identity=str(key), password="segreta")
+    ctx = SshContext(p, b)
+    try:
+        rsh = ctx.rsh()
+        assert "-p 2222" in rsh and f"'{key}'" in rsh
+        # con password si usa SSH_ASKPASS, quindi niente BatchMode; la password non è nella riga
+        assert ("BatchMode=yes" in rsh) == (ctx._askpass is None)
+        assert "segreta" not in rsh
+        assert ctx.remote("/a b") == "admin@10.0.0.5:/a b"
+    finally:
+        ctx.close()
+    d = p.to_dict()
+    assert "password" not in d
+    assert Profile.from_dict(d).port == 2222
+    assert Profile(host="fe80::1", user="u").userhost == "u@[fe80::1]"
+    with pytest.raises(core.RsyncDlError):
+        Profile(host="-oProxyCommand=x").validate()
+
+
+def test_config_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "config_dir", lambda: tmp_path)
+    cfg = core.AppConfig()
+    cfg.profiles.append(Profile(name="vm", host="h", password="pw"))
+    cfg.options.parallel = 4
+    cfg.theme = "medium"
+    cfg.save()
+    text = (tmp_path / "config.json").read_text()
+    assert "pw" not in text
+    again = core.AppConfig.load()
+    assert again.options.parallel == 4 and again.theme == "medium" and again.profiles[0].host == "h"
+    (tmp_path / "config.json").write_text("{rotto")
+    assert core.AppConfig.load().profiles == []
+    assert (tmp_path / "config.broken.json").exists()
+
+
+# ------------------------------------------------------------ integrazione ---
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+@pytest.fixture()
+def remote(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "log_dir", lambda: tmp_path / "logs")
+    (tmp_path / "logs").mkdir()
+    dd = tmp_path / "remote" / "ncdata"
+    (dd / ".ocdata").parent.mkdir(parents=True)
+    (dd / ".ocdata").write_text("")
+    (dd / "appdata_oc123" / "preview").mkdir(parents=True)
+    (dd / "appdata_oc123" / "preview" / "big.png").write_bytes(os.urandom(50_000))
+    for sub in ("files/Foto 2024", "files/Documenti", "cache", "uploads/123", "files_trashbin/files"):
+        (dd / "alice" / sub).mkdir(parents=True)
+    (dd / "alice" / "files" / "Foto 2024" / "mare àè.jpg").write_bytes(os.urandom(300_000))
+    (dd / "alice" / "files" / "Documenti" / "tesi.pdf").write_bytes(os.urandom(120_000))
+    (dd / "alice" / "files" / "Documenti" / "x.ocTransferId123.part").write_bytes(b"tmp")
+    (dd / "alice" / "files" / "cache").mkdir()  # cartella utente chiamata cache: va copiata!
+    (dd / "alice" / "files" / "cache" / "mia.txt").write_text("mia")
+    (dd / "alice" / "files" / "radice.txt").write_text("ciao")
+    (dd / "alice" / "cache" / "c.bin").write_bytes(b"c")
+    (dd / "alice" / "uploads" / "123" / "chunk").write_bytes(b"u")
+    (dd / "alice" / "files_trashbin" / "files" / "old.txt").write_text("old")
+    (dd / "bob" / "files").mkdir(parents=True)
+    (dd / "bob" / "files" / "nota.txt").write_text("bob")
+    (dd / "nextcloud.log").write_text("log")
+    b = Backend("native", [shutil.which("rsync") or "rsync"], [FAKESSH])
+    b.version, b.version_text = core.probe_rsync(b.rsync_argv)
+    ctx = SshContext(Profile(name="t", host="fakehost", user="me", nc_datadir=str(dd)), b)
+    yield ctx, dd, tmp_path
+    ctx.close()
+
+
+pytestmark_int = pytest.mark.skipif(not HAVE_RSYNC, reason="serve rsync locale (POSIX)")
+
+
+@pytestmark_int
+def test_connection_and_listing(remote):
+    ctx, dd, _ = remote
+    info = core.test_connection(ctx)
+    assert info.remote_rsync.startswith("rsync")
+    names = [e.name for e in core.list_dir(ctx, str(dd / "alice" / "files"))]
+    assert names[:3] == ["cache", "Documenti", "Foto 2024"]  # cartelle prima, ordine alfabetico
+    assert "radice.txt" in names
+    with pytest.raises(core.RsyncDlError):
+        core.list_dir(ctx, str(dd / "non-esiste"))
+
+
+@pytestmark_int
+def test_nc_discover_and_scan(remote):
+    ctx, dd, _ = remote
+    info = core.nc_discover(ctx, hint=str(dd))
+    assert sorted(info.users) == ["alice", "bob"] and not info.encryption_suspected
+    opts = TransferOptions()
+    filters = [f"--exclude={r}" for r in nc_excludes_for(str(dd), str(dd), opts, contents=True)]
+    res = core.scan_tree(ctx, str(dd), filters)
+    assert "appdata_oc123" not in res.per_child
+    assert res.total_bytes == 300_000 + 120_000 + 3 + 4 + 3 + 3 + 3  # niente cache/uploads/part
+
+
+@pytestmark_int
+def test_download_datadir_with_preset_and_verify(remote):
+    ctx, dd, tmp = remote
+    dest = tmp / "locale"
+    opts = TransferOptions(nc_skip_trash=True, retry_wait=1)
+    job = TransferJob([str(dd)], str(dest))
+    lines = []
+    res = job.run(ctx, opts, on_line=lambda j, s: lines.append(s))
+    assert res.status == "done", "\n".join(lines)
+    out = dest / "ncdata"
+    assert _sha(out / "alice/files/Foto 2024/mare àè.jpg") == _sha(dd / "alice/files/Foto 2024/mare àè.jpg")
+    assert (out / "alice/files/cache/mia.txt").read_text() == "mia"
+    assert (out / "bob/files/nota.txt").exists()
+    for gone in ("appdata_oc123", "alice/cache", "alice/uploads", "alice/files_trashbin",
+                 "alice/files/Documenti/x.ocTransferId123.part"):
+        assert not (out / gone).exists(), gone
+    assert job.progress.percent == 100
+    n, _ = job.verify(ctx, opts)
+    assert n == 0
+    (out / "alice/files/radice.txt").write_text("CIAO")  # stessa dimensione, contenuto diverso
+    n, diffs = job.verify(ctx, opts)
+    assert n == 1 and "radice.txt" in diffs[0]
+
+
+@pytestmark_int
+def test_retry_after_ssh_failure(remote, monkeypatch):
+    ctx, dd, tmp = remote
+    flag = tmp / "fail-once"
+    flag.write_text("1")
+    monkeypatch.setenv("FAKESSH_FAIL_FILE", str(flag))
+    job = TransferJob([str(dd / "bob")], str(tmp / "dl"))
+    res = job.run(ctx, TransferOptions(retry_wait=1))
+    assert res.status == "done" and res.attempts == 2
+    assert (tmp / "dl/bob/files/nota.txt").read_text() == "bob"
+
+
+@pytestmark_int
+def test_pause_and_resume_keeps_partial(remote):
+    ctx, dd, tmp = remote
+    big = dd / "bob" / "files" / "video.bin"
+    big.write_bytes(os.urandom(6 * 1024 * 1024))
+    opts = TransferOptions(bwlimit="1024", retry_wait=1, full_scan=False)
+    job = TransferJob([str(big)], str(tmp / "dl"))
+    t = threading.Thread(target=job.run, args=(ctx, opts))
+    t.start()
+    time.sleep(2.5)
+    job.stop(pause=True)
+    t.join(30)
+    assert job.status == "paused"
+    partial = tmp / "dl" / ".rsync-partial" / "video.bin"
+    assert partial.exists() and 0 < partial.stat().st_size < big.stat().st_size
+    job.reset_for_resume()
+    res = job.run(ctx, TransferOptions(retry_wait=1))
+    assert res.status == "done"
+    assert _sha(tmp / "dl" / "video.bin") == _sha(big)
+
+
+@pytestmark_int
+def test_split_job(remote):
+    ctx, dd, tmp = remote
+    scan = core.scan_tree(ctx, str(dd / "alice" / "files"))
+    jobs = core.split_job(ctx, str(dd / "alice" / "files"), str(tmp / "dl"), scan)
+    labels = [j.label for j in jobs]
+    assert labels[0] == "files/Foto 2024"  # la più grande per prima
+    assert "files/ (file sciolti)" in labels
+    for j in jobs:
+        assert j.run(ctx, TransferOptions(retry_wait=1)).status == "done"
+    assert (tmp / "dl/files/radice.txt").read_text() == "ciao"
+    assert (tmp / "dl/files/Documenti/tesi.pdf").exists()
+
+
+@pytestmark_int
+def test_fetch_remote_file(remote):
+    ctx, dd, _ = remote
+    cfg = dd.parent / "config.php"
+    cfg.write_text("<?php $CONFIG = array ( 'datadirectory' => '/mnt/ncdata', );")
+    data = core.fetch_remote_file(ctx, str(cfg))
+    assert data and core._NC_DATADIR_RE.search(data.decode()).group(1) == "/mnt/ncdata"
+
+
+@pytestmark_int
+def test_split_respects_nextcloud_preset(remote):
+    ctx, dd, tmp = remote
+    opts = TransferOptions(retry_wait=1, nc_skip_trash=True)
+    jobs = core.split_job(ctx, str(dd / "alice"), str(tmp / "dl"), None, opts)
+    labels = sorted(j.label for j in jobs)
+    assert labels == ["alice/files"]  # cache, uploads e cestino esclusi; nessun file sciolto
+    assert core.nc_is_excluded(str(dd / "alice" / "cache"), str(dd), opts)
+    assert not core.nc_is_excluded(str(dd / "alice" / "files" / "cache"), str(dd), opts)
