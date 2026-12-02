@@ -236,3 +236,119 @@ def test_rclone_job_ftp_resume(tmp_path, ftp_server, monkeypatch):
     assert job.progress.percent == 100
     assert job.verify(ctx, opts)[0] == 0
     ctx.close()
+
+
+# ------------------------------------------------------------------ S3 ---
+def test_sigv4_matches_botocore():
+    pytest.importorskip("botocore")
+    import hashlib as _h
+    from datetime import datetime, timezone
+
+    from botocore.auth import S3SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    creds = Credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+    cases = [
+        ("GET", "http://127.0.0.1:9000/bucket/dir/file%20name.bin?uploadId=abc%2Fx&partNumber=3", b"",
+         "127.0.0.1:9000", "/bucket/dir/file%20name.bin", {"uploadId": "abc/x", "partNumber": "3"}, {}, "us-east-1"),
+        ("POST", "https://s3.eu-south-1.amazonaws.com/bkt/a/b%2Bc.iso?uploadId=XYZ", b"<CompleteMultipartUpload/>",
+         "s3.eu-south-1.amazonaws.com", "/bkt/a/b%2Bc.iso", {"uploadId": "XYZ"},
+         {"content-type": "application/xml"}, "eu-south-1"),
+    ]
+    for method, url, body, host, path, query, headers, region in cases:
+        digest = _h.sha256(body).hexdigest()
+        req = AWSRequest(method=method, url=url, data=body or None,
+                         headers={**{k.title(): v for k, v in headers.items()}, "X-Amz-Content-SHA256": digest})
+        S3SigV4Auth(creds, "s3", region).add_auth(req)
+        now = datetime.strptime(req.headers["X-Amz-Date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        mine = resume.sigv4_headers(method, host, path, query, headers, digest, creds.access_key, creds.secret_key,
+                                    region, now=now)
+        assert mine["authorization"] == req.headers["Authorization"]
+
+
+@pytest.fixture()
+def s3_server():
+    pytest.importorskip("moto")
+    boto3 = pytest.importorskip("boto3")
+    import socket as _s
+
+    from moto.server import ThreadedMotoServer
+
+    with _s.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
+    server.start()
+    endpoint = f"http://127.0.0.1:{port}"
+    client = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id="testkey", aws_secret_access_key="testsecret",
+                          region_name="us-east-1")
+    client.create_bucket(Bucket="bucket")
+    yield endpoint, client
+    server.stop()
+
+
+def test_s3_target_resume(s3_server):
+    endpoint, client = s3_server
+    target = resume.S3Target(endpoint, "us-east-1", "bucket", "testkey", "testsecret", part_size=resume.S3_MIN_PART)
+    psize = target.part_size(0)
+    data = os.urandom(3 * psize + 4321)
+    key = "backup/disk image.img"
+    target.set_mtime(key, 1_700_000_000.5)
+    assert target.final_size(key) is None and target.resume_offset(key, len(data)) == 0
+    stop = StopAfter(psize + resume.PIECE)
+    with pytest.raises(resume.Stopped):
+        target.upload(key, 0, len(data), io.BytesIO(data), resume.Pump(stop.event, stop))
+    # nuova istanza = nuovo avvio del programma: ritrova l'upload e le parti sul server
+    target2 = resume.S3Target(endpoint, "us-east-1", "bucket", "testkey", "testsecret", part_size=resume.S3_MIN_PART)
+    off = target2.resume_offset(key, len(data))
+    assert off == psize  # la parte 1 è completa, la 2 si era interrotta a metà e si rifà
+    target2.upload(key, off, len(data), io.BytesIO(data[off:]), resume.Pump(threading.Event(), lambda n: None))
+    target2.finalize(key, len(data), None)
+    obj = client.get_object(Bucket="bucket", Key=key)
+    assert sha(obj["Body"].read()) == sha(data)
+    assert obj["Metadata"].get("mtime", "").startswith("1700000000.5")  # come lo scrive rclone
+    assert not client.list_multipart_uploads(Bucket="bucket").get("Uploads")
+    # annullamento: l'upload in corso viene abortito, niente parti a pagamento
+    target2.set_mtime("x.bin", None)
+    stop = StopAfter(resume.PIECE)
+    with pytest.raises(resume.Stopped):
+        target2.upload("x.bin", 0, len(data), io.BytesIO(data), resume.Pump(stop.event, stop))
+    target2.discard("x.bin")
+    assert not client.list_multipart_uploads(Bucket="bucket").get("Uploads")
+
+
+@pytest.mark.skipif(not RCLONE or os.name == "nt", reason="serve rclone")
+def test_rclone_job_s3_resume(tmp_path, s3_server, monkeypatch):
+    monkeypatch.setattr(core, "log_dir", lambda: (tmp_path / "logs").mkdir(exist_ok=True) or tmp_path / "logs")
+    # alcune sandbox impostano AWS_CA_BUNDLE per il loro proxy: rclone 1.60 non lo gestisce col suo trasporto
+    monkeypatch.delenv("AWS_CA_BUNDLE", raising=False)
+    endpoint, client = s3_server
+    src = tmp_path / "vm" / "data"
+    src.mkdir(parents=True)
+    big = os.urandom(12 * 1024 * 1024 + 99)
+    (src / "big.iso").write_bytes(big)
+    (src / "small.txt").write_text("ciao")
+    ctx = SshContext(Profile(host="vm"), Backend("native", ["rsync"], ["ssh"]))
+    d = Destination(kind="s3", path="bucket/backup", s3_provider="Other", s3_endpoint=endpoint,
+                    s3_region="us-east-1", access_key="testkey", secret_key="testsecret")
+    opts = TransferOptions(resume_threshold_mb=1, bwlimit="2048", retry_wait=1)
+    job = dest.RcloneJob([str(src)], "bucket/backup", dest=d, rclone=RCLONE, src_prefix="")
+    lines: list[str] = []
+    t = threading.Thread(target=job.run, args=(ctx, opts), kwargs={"on_line": lambda j, s: lines.append(s)})
+    t.start()
+    end = time.monotonic() + 30
+    while time.monotonic() < end and job.progress.bytes_done < 7 * 1024 * 1024:
+        time.sleep(0.1)
+    job.stop(pause=True)
+    t.join(30)
+    assert job.status == "paused", "\n".join(lines)
+    assert client.list_multipart_uploads(Bucket="bucket").get("Uploads")  # parti conservate per la ripresa
+    job.reset_for_resume()
+    res = job.run(ctx, TransferOptions(resume_threshold_mb=1, retry_wait=1), on_line=lambda j, s: lines.append(s))
+    assert res.status == "done", "\n".join(lines)
+    assert any(s.startswith("↻") for s in lines)
+    assert sha(client.get_object(Bucket="bucket", Key="backup/data/big.iso")["Body"].read()) == sha(big)
+    assert client.get_object(Bucket="bucket", Key="backup/data/small.txt")["Body"].read() == b"ciao"
+    assert job.verify(ctx, opts)[0] == 0
+    ctx.close()

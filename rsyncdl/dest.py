@@ -67,8 +67,17 @@ from .core import (
     nc_excludes_for,
 )
 from .i18n import N_, _
-from .resume import FtpTarget, NextcloudTarget, Pump, ResumableTarget, ShellTarget, Stopped, nextcloud_split, \
-    parse_rate
+from .resume import (
+    FtpTarget,
+    NextcloudTarget,
+    Pump,
+    ResumableTarget,
+    S3Target,
+    ShellTarget,
+    Stopped,
+    nextcloud_split,
+    parse_rate,
+)
 
 KINDS = ("local", "ssh", "smb", "nfs", "sftp", "ftp", "webdav", "s3", "rclone")
 KIND_LABELS = {
@@ -597,6 +606,17 @@ class RcloneJob(TransferJob):
                 return target, root
             target.ctx.close()
             return None
+        if d.kind == "s3":
+            access = d.access_key or os.environ.get("AWS_ACCESS_KEY_ID", "")
+            secret = d.secret_key or os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+            if not (access and secret):
+                return None  # credenziali da ruolo IAM o simili: le gestisce solo rclone
+            bucket, _sep, prefix = root.strip("/").partition("/")
+            # come rclone: AWS usa l'indirizzo virtual-hosted, gli altri provider il path-style
+            path_style = d.s3_provider.lower() not in ("aws", "alibaba", "netease", "tencentcos")
+            return S3Target(d.s3_endpoint, d.s3_region, bucket, access, secret,
+                            os.environ.get("AWS_SESSION_TOKEN", "") if not d.access_key else "",
+                            path_style=path_style, insecure=d.insecure_tls), prefix
         if d.kind == "webdav" and d.vendor == "nextcloud":
             split = nextcloud_split(d.url, root)
             if split:
@@ -703,6 +723,7 @@ class RcloneJob(TransferJob):
                     if tgt.final_size(dest_rel) == size:
                         account(size)
                         break
+                    tgt.set_mtime(dest_rel, mtime)
                     offset = tgt.resume_offset(dest_rel, size)
                     if offset:
                         on_line(self, "↻ " + _("Ripresa di {name} da {done} su {total}", name=rel,
@@ -723,6 +744,11 @@ class RcloneJob(TransferJob):
                 except Stopped:
                     if proc is not None:
                         _terminate(proc)
+                    if not self._pause:
+                        try:  # annullato: niente parziali (su S3 le parti costano spazio)
+                            tgt.discard(dest_rel)
+                        except Exception:
+                            pass
                     self.status = "paused" if self._pause else "cancelled"
                     msg = (_("In pausa: riprendendo, i file grandi continuano dal punto in cui erano.")
                            if self._pause else _("Annullato."))

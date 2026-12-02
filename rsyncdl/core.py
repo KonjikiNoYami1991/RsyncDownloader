@@ -25,6 +25,13 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.3.0 - 2026-12-02
+    Aggiunto: ripresa dei file grandi verso S3 e compatibili tramite upload multipart (le parti
+    già caricate restano sul server e si riparte dalla prima mancante), firma AWS SigV4 con la
+    sola libreria standard, data salvata come X-Amz-Meta-Mtime (come rclone). Annullando un
+    trasferimento l'upload multipart viene abortito, per non lasciare parti a pagamento.
+    Modificato: dimensione delle parti S3 adattiva (minimo 5 MiB, al massimo 1000 parti per file).
+
 1.2.0 - 2026-12-02
     Aggiunto: ripresa dei file grandi anche con rclone (resume.py). FTP/FTPS con SIZE+APPE,
     SFTP con shell con «cat >>» via SSH, WebDAV Nextcloud con l'upload a blocchi v2; la sorgente
@@ -73,7 +80,7 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __build_date__ = "2026-12-02"
 
 IS_WINDOWS = os.name == "nt"

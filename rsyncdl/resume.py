@@ -13,8 +13,10 @@ FTP / FTPS          SIZE del file parziale, poi APPE (accoda); alla fine RNFR/RN
 SFTP con shell      ``cat >> file.rsyncdl-partial`` via SSH; alla fine ``mv`` e ``touch``
 WebDAV Nextcloud    upload a blocchi v2: i blocchi già caricati restano sul server (24 ore)
                     e vengono saltati; il server li assembla con MOVE
-altre               nessuna ripresa possibile: il file riparte da capo (S3, WebDAV generico,
-                    SMB non montata, SFTP senza shell)
+S3 e compatibili    upload multipart: le parti già caricate restano sul server (ListParts) e si
+                    riparte dalla prima mancante; firma AWS SigV4; annullando, l'upload è abortito
+altre               nessuna ripresa possibile: il file riparte da capo (WebDAV generico,
+                    SMB non montata, SFTP senza shell, S3 con credenziali da ruolo IAM)
 ==================  ==========================================================================
 
 Il file in corso ha nome ``<nome>.rsyncdl-partial`` e prende il nome definitivo solo a fine
@@ -100,6 +102,9 @@ class ResumableTarget:
     """Interfaccia comune. ``rel`` è il percorso del file sulla destinazione (POSIX)."""
 
     name = "base"
+
+    def set_mtime(self, rel: str, mtime: float | None) -> None:
+        """Data di modifica da applicare (per S3 va indicata all'inizio dell'upload)."""
 
     def final_size(self, rel: str) -> int | None:
         raise NotImplementedError
@@ -475,3 +480,258 @@ def nextcloud_split(url: str, path: str) -> tuple[str, str, str] | None:
     if not m or not m.group(2):
         return None
     return m.group(1), unquote(m.group(2)), (m.group(3) or "/")
+
+
+# --------------------------------------------------------------------------- #
+# S3 (e compatibili): upload multipart con ripresa                              #
+# --------------------------------------------------------------------------- #
+_S3NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+S3_MIN_PART = 5 * 1024 * 1024        # limiti di S3: parti da 5 MiB a 5 GiB, al massimo 10000 parti
+S3_MAX_PARTS = 10000
+
+
+def _uri_encode(text: str, keep_slash: bool) -> str:
+    return quote(text, safe="-_.~" + ("/" if keep_slash else ""))
+
+
+def sigv4_headers(method: str, host: str, path: str, query: dict[str, str], headers: dict[str, str],
+                  payload_hash: str, access_key: str, secret_key: str, region: str,
+                  session_token: str = "", now: datetime | None = None) -> dict[str, str]:
+    """Intestazioni firmate AWS Signature Version 4 per S3 (``path`` già codificato)."""
+    import hmac
+
+    now = now or datetime.now(timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+    day = amzdate[:8]
+    h = {k.lower(): str(v) for k, v in headers.items()}
+    h["host"] = host
+    h["x-amz-date"] = amzdate
+    h["x-amz-content-sha256"] = payload_hash
+    if session_token:
+        h["x-amz-security-token"] = session_token
+    canonical_query = "&".join(f"{_uri_encode(k, False)}={_uri_encode(v, False)}" for k, v in sorted(query.items()))
+    names = sorted(h)
+    canonical_headers = "".join(f"{k}:{' '.join(h[k].strip().split())}\n" for k in names)
+    signed = ";".join(names)
+    creq = "\n".join([method, path, canonical_query, canonical_headers, signed, payload_hash])
+    scope = f"{day}/{region}/s3/aws4_request"
+    sts = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope, hashlib.sha256(creq.encode()).hexdigest()])
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret_key).encode(), day), region), "s3"), "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    h["authorization"] = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    return h
+
+
+class S3Target(ResumableTarget):
+    """Upload multipart S3: le parti già caricate restano sul server e si riprende dalla prima mancante.
+
+    La dimensione delle parti dipende solo dalla dimensione del file, così una ripresa ritrova
+    sempre le stesse parti. Un upload annullato viene abortito per non lasciare parti a pagamento.
+    """
+
+    name = "s3"
+
+    def __init__(self, endpoint: str, region: str, bucket: str, access_key: str, secret_key: str,
+                 session_token: str = "", path_style: bool = True, insecure: bool = False, timeout: float = 120,
+                 part_size: int = S3_MIN_PART):
+        self.region = region or "us-east-1"
+        self.bucket = bucket
+        self.access_key, self.secret_key, self.token = access_key, secret_key, session_token
+        self.path_style = path_style
+        if not endpoint:
+            endpoint = f"https://s3.{self.region}.amazonaws.com"
+        u = urlsplit(endpoint if "://" in endpoint else "https://" + endpoint)
+        self.scheme, self.netloc = u.scheme, u.netloc
+        self.timeout, self.insecure = timeout, insecure
+        self.base_part = max(S3_MIN_PART, part_size)
+        self._mtime: dict[str, float] = {}
+        self._uploads: dict[str, tuple[str, dict[int, str]]] = {}  # key -> (UploadId, {parte: ETag})
+
+    # -- HTTP --------------------------------------------------------------- #
+    def part_size(self, total: int) -> int:
+        """Parti piccole = ripresa più fine: al massimo 1000 parti per file, mai sotto 5 MiB (limite S3).
+
+        Dipende solo dalla dimensione del file, così una ripresa ritrova sempre le stesse parti.
+        """
+        mib = 1024 * 1024
+        size = max(self.base_part, -(-total // 1000 // mib) * mib)
+        while size * S3_MAX_PARTS < total:
+            size *= 2
+        return size
+
+    def _host(self) -> str:
+        return self.netloc if self.path_style else f"{self.bucket}.{self.netloc}"
+
+    def _path(self, key: str = "") -> str:
+        p = "/" + _uri_encode(key.lstrip("/"), True) if key else "/"
+        return f"/{_uri_encode(self.bucket, False)}{p if key else ''}" if self.path_style else p
+
+    def _conn(self) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            ctx = ssl.create_default_context()
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            return http.client.HTTPSConnection(self._host(), timeout=self.timeout, context=ctx)
+        return http.client.HTTPConnection(self._host(), timeout=self.timeout)
+
+    def _signed(self, method: str, path: str, query: dict[str, str], headers: dict[str, str] | None,
+                payload_hash: str) -> tuple[str, dict[str, str]]:
+        h = sigv4_headers(method, self._host(), path, query, headers or {}, payload_hash, self.access_key,
+                          self.secret_key, self.region, self.token)
+        qs = "&".join(f"{_uri_encode(k, False)}={_uri_encode(v, False)}" if v else _uri_encode(k, False)
+                      for k, v in sorted(query.items()))
+        return path + ("?" + qs if qs else ""), h
+
+    def _req(self, method: str, key: str, query: dict[str, str] | None = None, body: bytes = b"",
+             headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        url, h = self._signed(method, self._path(key), query or {}, headers, hashlib.sha256(body).hexdigest())
+        conn = self._conn()
+        try:
+            conn.request(method, url, body=body or None, headers=h)
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _error(status: int, body: bytes) -> str:
+        try:
+            root = ET.fromstring(body)
+            code = root.findtext("Code") or ""
+            msg = root.findtext("Message") or ""
+            return f"{status} {code} {msg}".strip()
+        except ET.ParseError:
+            return str(status)
+
+    # -- multipart ---------------------------------------------------------- #
+    def _find_upload(self, key: str) -> str | None:
+        status, _h, body = self._req("GET", "", {"uploads": "", "prefix": key})
+        if status != 200:
+            raise RsyncDlError(_("S3: elenco degli upload in corso non riuscito ({err}).",
+                                 err=self._error(status, body)))
+        best = None
+        for up in ET.fromstring(body).findall("s3:Upload", _S3NS):
+            if up.findtext("s3:Key", namespaces=_S3NS) == key:
+                initiated = up.findtext("s3:Initiated", default="", namespaces=_S3NS)
+                uid = up.findtext("s3:UploadId", namespaces=_S3NS)
+                if uid and (best is None or initiated > best[0]):
+                    best = (initiated, uid)
+        return best[1] if best else None
+
+    def _list_parts(self, key: str, upload_id: str) -> dict[int, tuple[int, str]]:
+        parts: dict[int, tuple[int, str]] = {}
+        marker = "0"
+        while True:
+            status, _h, body = self._req("GET", key, {"uploadId": upload_id, "part-number-marker": marker})
+            if status == 404:
+                return {}
+            if status != 200:
+                raise RsyncDlError(_("S3: elenco delle parti non riuscito ({err}).", err=self._error(status, body)))
+            root = ET.fromstring(body)
+            for p in root.findall("s3:Part", _S3NS):
+                n = int(p.findtext("s3:PartNumber", default="0", namespaces=_S3NS))
+                parts[n] = (int(p.findtext("s3:Size", default="0", namespaces=_S3NS)),
+                            p.findtext("s3:ETag", default="", namespaces=_S3NS))
+            if root.findtext("s3:IsTruncated", default="false", namespaces=_S3NS) != "true":
+                return parts
+            marker = root.findtext("s3:NextPartNumberMarker", default="0", namespaces=_S3NS)
+
+    def _abort(self, key: str, upload_id: str) -> None:
+        self._req("DELETE", key, {"uploadId": upload_id})
+
+    def final_size(self, rel: str) -> int | None:
+        status, h, _b = self._req("HEAD", rel)
+        if status == 404:
+            return None
+        if status != 200:
+            raise RsyncDlError(_("S3: risposta inattesa {status}.", status=status))
+        return int(h.get("content-length", "0"))
+
+    def set_mtime(self, rel: str, mtime: float | None) -> None:
+        if mtime:
+            self._mtime[rel] = mtime
+
+    def resume_offset(self, rel: str, total: int) -> int:
+        psize = self.part_size(total)
+        uid = self._find_upload(rel)
+        if not uid:
+            self._uploads.pop(rel, None)
+            return 0
+        parts = self._list_parts(rel, uid)
+        n = 0
+        while n + 1 in parts and parts[n + 1][0] == min(psize, total - n * psize) and (n + 1) * psize <= total:
+            n += 1
+        if not n and parts:
+            # parti di dimensione diversa (altro programma o altra versione): si ricomincia pulito
+            self._abort(rel, uid)
+            self._uploads.pop(rel, None)
+            return 0
+        self._uploads[rel] = (uid, {k: parts[k][1] for k in range(1, n + 1)})
+        return n * psize
+
+    def upload(self, rel: str, offset: int, total: int, stream, pump: Pump) -> None:
+        psize = self.part_size(total)
+        if offset % psize:
+            raise RsyncDlError(_("Ripresa S3 non allineata alle parti."))
+        if rel not in self._uploads:
+            headers = {}
+            if rel in self._mtime:
+                headers["x-amz-meta-mtime"] = f"{self._mtime[rel]:.9f}"  # stessa convenzione di rclone
+            status, _h, body = self._req("POST", rel, {"uploads": ""}, headers=headers)
+            if status != 200:
+                raise RsyncDlError(_("S3: avvio dell'upload non riuscito ({err}).", err=self._error(status, body)))
+            uid = ET.fromstring(body).findtext("s3:UploadId", namespaces=_S3NS) or ""
+            self._uploads[rel] = (uid, {})
+        uid, etags = self._uploads[rel]
+        number = offset // psize + 1
+        pos = offset
+        while pos < total:
+            size = min(psize, total - pos)
+            url, h = self._signed("PUT", self._path(rel), {"partNumber": str(number), "uploadId": uid},
+                                  {"content-length": str(size)}, "UNSIGNED-PAYLOAD")
+            conn = self._conn()
+            try:
+                conn.putrequest("PUT", url, skip_host=True, skip_accept_encoding=True)
+                for k, v in h.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                sent = 0
+                for data in pump.chunks(stream, size):
+                    conn.send(data)
+                    sent += len(data)
+                if sent != size:
+                    raise RsyncDlError(_("La sorgente si è interrotta prima della fine del file."))
+                r = conn.getresponse()
+                body = r.read()
+                if r.status != 200:
+                    raise RsyncDlError(_("S3: invio della parte {n} non riuscito ({err}).", n=number,
+                                         err=self._error(r.status, body)))
+                etags[number] = r.getheader("ETag") or ""
+            finally:
+                conn.close()
+            pos += size
+            number += 1
+
+    def finalize(self, rel: str, total: int, mtime: float | None) -> None:
+        uid, etags = self._uploads[rel]
+        xml = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{etags[n]}</ETag></Part>" for n in sorted(etags))
+        body = f"<CompleteMultipartUpload>{xml}</CompleteMultipartUpload>".encode()
+        status, _h, resp = self._req("POST", rel, {"uploadId": uid}, body=body,
+                                     headers={"content-type": "application/xml"})
+        if status != 200 or b"<Error>" in resp:
+            raise RsyncDlError(_("S3: completamento dell'upload non riuscito ({err}).", err=self._error(status, resp)))
+        self._uploads.pop(rel, None)
+        got = self.final_size(rel)
+        if got != total:
+            raise RsyncDlError(_("Dimensione inattesa dopo l'invio di {name}: {got} invece di {total}",
+                                 name=rel, got=got, total=total))
+
+    def discard(self, rel: str) -> None:
+        uid = self._uploads.pop(rel, (None, {}))[0] or self._find_upload(rel)
+        if uid:
+            self._abort(rel, uid)

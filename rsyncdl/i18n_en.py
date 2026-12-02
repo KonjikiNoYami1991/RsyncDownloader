@@ -1282,8 +1282,6 @@ EN: dict[str, str] = {
         '{name}: {err}. Retry {n}/{tot} in {secs} s, from the point reached...',
     'Ripresa dei file grandi anche con rclone':
         'Resume large files with rclone too',
-    'FTP/FTPS, SFTP con shell e WebDAV Nextcloud: un file grande interrotto riparte dal punto raggiunto invece che da capo':
-        'FTP/FTPS, SFTP with a shell and Nextcloud WebDAV: an interrupted large file continues from the point reached instead of starting over',
     'Soglia dei file grandi':
         'Large file threshold',
     'Da questa dimensione un file usa la ripresa; i più piccoli li copia rclone':
@@ -1306,4 +1304,20 @@ EN: dict[str, str] = {
         'The source stopped before the end of the file.',
     'WebDAV: invio del blocco {n} non riuscito ({status}).':
         'WebDAV: sending chunk {n} failed ({status}).',
+    'FTP/FTPS, SFTP con shell, WebDAV Nextcloud e S3: un file grande interrotto riparte dal punto raggiunto invece che da capo':
+        'FTP/FTPS, SFTP with a shell, Nextcloud WebDAV and S3: an interrupted large file continues from the point reached instead of starting over',
+    'S3: elenco degli upload in corso non riuscito ({err}).':
+        'S3: listing ongoing uploads failed ({err}).',
+    'S3: risposta inattesa {status}.':
+        'S3: unexpected response {status}.',
+    'Ripresa S3 non allineata alle parti.':
+        'S3 resume not aligned to parts.',
+    "S3: completamento dell'upload non riuscito ({err}).":
+        'S3: completing the upload failed ({err}).',
+    'S3: elenco delle parti non riuscito ({err}).':
+        'S3: listing parts failed ({err}).',
+    "S3: avvio dell'upload non riuscito ({err}).":
+        'S3: starting the upload failed ({err}).',
+    'S3: invio della parte {n} non riuscito ({err}).':
+        'S3: sending part {n} failed ({err}).',
 }

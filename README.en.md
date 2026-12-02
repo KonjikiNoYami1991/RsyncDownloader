@@ -37,7 +37,7 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 
 - **Dual pane**: remote on the left, local on the right. Download by drag and drop, with the «Download ▶» button or with Ctrl+D.
 - **Only rsync and SSH**: remote browsing uses `rsync --list-only`, so the server only needs `sshd` and `rsync`. It also works when files can only be read through `sudo`.
-- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP and Nextcloud.
+- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP, Nextcloud and S3.
 - **Smart retries**: network errors, timeouts and dropped SSH sessions are retried automatically with growing waits (10 s, 20 s, 40 s… up to 5 minutes).
 - **Checksum verification** at the end. It is a second, read-only pass that reports files that differ or are missing.
 - **Parallel transfers**: a large folder is split into subfolders, each with its own rsync. This uses more CPU cores for SSH encryption and more TCP streams.
@@ -311,10 +311,16 @@ On its own, rclone does not resume interrupted files: if a transfer fails it del
 | FTP / FTPS | from the exact byte | `SIZE` of the partial, then `APPE` (append); at the end `RNFR/RNTO` and `MFMT` for the date |
 | SFTP with a shell (most SSH servers) | from the exact byte | `cat >> file.rsyncdl-partial` over SSH, then `mv` and `touch` |
 | Nextcloud WebDAV | from the last complete chunk | [chunked upload v2](https://github.com/nextcloud/documentation/blob/master/developer_manual/client_apis/WebDAV/chunking.rst): chunks already sent stay on the server for 24 hours and the server assembles them |
-| S3, generic WebDAV, unmounted SMB, SFTP without a shell | whole file | the protocol (or rclone) cannot append: the file starts over |
+| S3 and compatible (AWS, MinIO, Ceph, Wasabi, Cloudflare R2…) | from the last complete part | multipart upload: parts already uploaded stay on the server, the app lists them and continues from the first missing one |
+| Generic WebDAV, unmounted SMB, SFTP without a shell | whole file | the protocol (or rclone) cannot append: the file starts over |
 
 - The file in progress is called `<name>.rsyncdl-partial` and only gets its real name once complete, so nobody sees truncated files under the final name.
 - If the source changes size in the meantime, the partial file is discarded.
+- **S3**:
+  - parts of at least 5 MiB (the S3 minimum), at most 1000 per file, so an interruption loses at most one part;
+  - you need the key pair, in the form or in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`; with IAM-role credentials resume is not available;
+  - when **paused**, parts stay on the server and use (billed) space; when **cancelled**, the upload is aborted and its parts deleted;
+  - as a safety net, add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket.
 - «Test destination» tells you whether resume is available.
 - On the command line: `--resume-threshold MiB` changes the threshold, `--no-resume-large` turns it off.
 
@@ -440,7 +446,7 @@ Designed following WCAG 2.1/2.2 level AA.
 rsyncdl/
   core.py      engine: rsync backends, SSH, remote listing, jobs, Nextcloud, config (stdlib only)
   dest.py      destinations: SSH server (direct/bridge), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
-  resume.py    resume of large files for FTP/FTPS, SFTP with a shell, Nextcloud WebDAV
+  resume.py    resume of large files for FTP/FTPS, SFTP with a shell, Nextcloud WebDAV, S3 (multipart)
   cli.py       command line
   gui.py       PySide6 interface
   theme.py     palettes, SVG icons, style sheet, contrast
@@ -468,6 +474,7 @@ python3 -m venv .venv
 - [Nextcloud — Backup](https://docs.nextcloud.com/server/stable/admin_manual/maintenance/backup.html) and [occ system commands](https://docs.nextcloud.com/server/latest/admin_manual/occ_system.html): data directory and maintenance mode
 - [macOS Sequoia: rsync replaced by openrsync (heise)](https://heise.de/-10350663) and [M. Tsai's write-up](https://mjtsai.com/blog/2025/06/06/sequoias-new-rsync/)
 - [rclone documentation (source on GitHub)](https://github.com/rclone/rclone/tree/master/docs/content): SFTP/SMB/FTP/WebDAV/S3 backends, `rclone obscure`, `rclone check`, exit codes
+- [Amazon S3: multipart upload and limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html) and [Signature Version 4](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html)
 - [cwRsync](https://www.itefix.net/cwrsync/) and [MSYS2 — filesystem paths](https://www.msys2.org/docs/filesystem-paths/)
 - [Qt ≥ 6.5 needs libxcb-cursor0 (Qt forum)](https://forum.qt.io/topic/163623/library-problem-libxcb-cursor0-libxcb-cursor-dev/5)
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/): accessibility guidelines
