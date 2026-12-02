@@ -117,3 +117,31 @@ def test_connection_failure_is_reported(win):
         os.environ.pop("FAKESSH_FAIL_FILE", None)
     assert w.ctx is None
     assert "Connection refused" in errors[0][1] or "SSH" in errors[0][1]
+
+
+def test_download_to_ssh_destination_and_rclone_test(win):
+    from rsyncdl import dest as dest_mod
+
+    w, dd, tmp, errors, _app = win
+    w.q_host.setText("fakehost")
+    w.connect_vm()
+    assert wait_until(lambda: w.ctx is not None), errors
+    # destinazione: un altro server SSH (rsync gira «sulla destinazione»)
+    target = tmp / "server2"
+    d = dest_mod.Destination(kind="ssh", host="server2", path=str(target), ssh_mode="direct", ssh_program=FAKESSH)
+    w._download_to_destination([(str(dd / "alice" / "files"), True, None)], d)
+    assert wait_until(lambda: w.queue.model.jobs and w.queue.model.jobs[-1].status in ("done", "failed"), 60), errors
+    job = w.queue.model.jobs[-1]
+    assert job.status == "done", (job.result, errors, w.log_view.toPlainText()[-2000:])
+    assert (target / "files" / "Foto" / "a.jpg").stat().st_size == 200_000
+    assert job.dest_label.startswith("server2:")
+    # modulo destinazione: tipo rclone con remote ":local:" e prova
+    if shutil.which("rclone"):
+        w.local_pane.set_kind("rclone")
+        assert w.local_pane.stack.currentIndex() == 1
+        w.local_pane.form.w["rclone_remote"].setText(":local:")
+        w.local_pane.form.w["path"].setText(str(tmp / "rc"))
+        w.test_destination()
+        assert wait_until(lambda: w.local_pane.form.info.text().startswith(("✔", "✖")), 30)
+        assert w.local_pane.form.info.text().startswith("✔"), w.local_pane.form.info.text()
+        assert (tmp / "rc").is_dir()

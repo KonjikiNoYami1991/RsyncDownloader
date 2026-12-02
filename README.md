@@ -23,6 +23,7 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 - [Preparare la VM](#preparare-la-vm)
 - [Uso dell'interfaccia grafica](#uso-dellinterfaccia-grafica)
 - [Uso da riga di comando](#uso-da-riga-di-comando)
+- [Destinazioni: direttamente dove servono](#destinazioni-direttamente-dove-servono)
 - [Recuperare i dati di Nextcloud](#recuperare-i-dati-di-nextcloud)
 - [Velocità: consigli per 50 GB e oltre](#velocità-consigli-per-50-gb-e-oltre)
 - [Accessibilità](#accessibilità)
@@ -53,6 +54,7 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 - **Gestione siti** come in FileZilla. I profili si salvano, le password mai.
 - **Coda** con avanzamento, velocità, tempo rimasto, file corrente, pausa/riprendi/annulla e log rsync completo per ogni elemento.
 - **Controllo dello spazio libero** prima di scaricare.
+- **Destinazioni remote senza doppio passaggio**: si può scaricare dalla VM direttamente su un altro server SSH, una share SMB/NFS, SFTP, FTP/FTPS, WebDAV (Nextcloud, ownCloud…), S3 o qualsiasi remote rclone. I dati non vengono mai salvati in locale per poi essere ricopiati.
 - **Non cancella mai nulla**, né in locale né sul server: `--delete` non viene mai usato.
 - **Multipiattaforma**:
   - Linux (qualsiasi distro);
@@ -95,7 +97,7 @@ Le opzioni di SSH sono pensate per i trasferimenti lunghi:
 | **Windows** | uno tra **cwRsync** (consigliato), **MSYS2** (`pacman -S rsync openssh`) o **WSL** con `rsync` e `openssh-client` |
 | **VM remota** | `sshd`, `rsync` installato e un utente che possa leggere i file (direttamente o via `sudo`) |
 
-La GUI usa **PySide6** (Qt 6, licenza LGPL). Il motore e la CLI usano solo la libreria standard di Python.
+La GUI usa **PySide6** (Qt 6, licenza LGPL). Il motore e la CLI usano solo la libreria standard di Python. Per le destinazioni SFTP, FTP, WebDAV, S3 e SMB non montate serve anche [rclone](https://rclone.org); per un server SSH di destinazione, rsync e ssh su quel server.
 
 ## Installazione
 
@@ -248,6 +250,84 @@ Codici di uscita:
 
 Per trasferimenti lunghi via SSH su un server, conviene lanciare la CLI dentro `tmux` o `screen`.
 
+## Destinazioni: direttamente dove servono
+
+Nel pannello di destra scegli il **tipo di destinazione**. Con «Cartella locale» vedi il navigatore dei file; con gli altri tipi compare un modulo con i soli campi necessari. Puoi anche scrivere un **indirizzo rapido** (es. `smb://nas/share/cartella`) e premere Invio: i campi si compilano da soli. Le destinazioni si salvano, password escluse, e **«Prova destinazione»** controlla che siano raggiungibili e scrivibili e dice quale metodo verrà usato.
+
+In nessun caso i file vengono scritti sul disco del computer locale per poi essere ricopiati.
+
+![Modulo destinazione: server SSH](docs/screenshot-it-light-destinazione.png)
+
+| Destinazione | Come viene fatta la copia | Da dove passano i dati |
+|---|---|---|
+| Cartella locale | rsync | VM → questo computer |
+| Share SMB o NFS **montata** (o `\\server\share` su Windows) | rsync sulla share, con opzioni adatte al filesystem | VM → questo computer → share, in streaming |
+| Server SSH con rsync | rsync lanciato **sulla destinazione**, che preleva dalla VM | **diretta**: VM → destinazione · **ponte**: VM → tunnel nel computer → destinazione |
+| SFTP, FTP/FTPS, WebDAV, S3, SMB non montata, remote rclone | [rclone](https://rclone.org) legge la VM via SFTP e scrive sulla destinazione | VM → questo computer → destinazione, in streaming |
+
+### Server SSH: copia diretta o ponte
+
+rsync [non copia direttamente tra due host remoti](https://manpages.debian.org/trixie/rsync/rsync.1.en.html), quindi il programma lo lancia sul server di destinazione:
+
+- **diretta**: la destinazione si collega da sola alla VM e i dati non passano dal tuo computer. È la più veloce. Serve che la destinazione raggiunga la VM in rete.
+- **ponte**: se la destinazione non vede la VM, un tunnel SSH inverso (`ssh -R`) fa passare la connessione dal tuo computer, che fa solo da tramite.
+- **automatica** (predefinita): prova la diretta e, se non funziona, usa il ponte.
+
+Per entrare nella VM, la destinazione usa il tuo **agente SSH inoltrato** (`ssh -A`): carica prima la chiave con `ssh-add`. In alternativa indica una chiave che si trova **sulla destinazione**.
+
+> ⚠️ Con l'agente inoltrato, chi è root sulla destinazione può usare la tua chiave finché la connessione è aperta (la chiave non viene copiata). Usa questa modalità solo verso server fidati, oppure una chiave dedicata sulla destinazione.
+
+La ripresa funziona come in locale: i file parziali restano sulla destinazione in `.rsync-partial`. Anche la verifica a checksum viene eseguita sulla destinazione.
+
+### Share montate e filesystem particolari
+
+Se la destinazione è una share SMB (CIFS) o un disco FAT/exFAT/NTFS, il programma lo riconosce e adatta rsync:
+- `--modify-window=1`: le date hanno una risoluzione grossolana (2 s su FAT), senza tolleranza tutto verrebbe ricopiato;
+- link simbolici saltati, perché questi filesystem non li supportano;
+- permessi Unix ignorati;
+- su FAT32 i file da 4 GiB in su vengono saltati, perché non possono esistere.
+
+Le share NFS vanno montate prima, perché il mount richiede i permessi di amministratore. Il programma trova da solo il punto di mount, anche quando la share è aperta dal file manager (gvfs su Linux).
+
+### Con rclone
+
+Per SFTP-only, FTP/FTPS, WebDAV, S3 e SMB non montata serve **rclone** installato sul computer locale:
+- Linux: dal gestore pacchetti;
+- macOS: `brew install rclone`;
+- Windows: `winget install Rclone.Rclone`.
+
+Come funziona:
+- rclone legge la VM via SFTP con le stesse credenziali del profilo. Con *Usa sudo* avvia `sudo -n sftp-server` sulla VM.
+- Le password passano a rclone tramite variabili d'ambiente, offuscate con `rclone obscure -`: non compaiono mai sulla riga di comando.
+- Per servizi con autenticazione particolare (Google Drive, OneDrive…) configura un remote con `rclone config` e scegli «Remote rclone configurato».
+- Con rclone un file interrotto riparte da capo; i file già completi vengono saltati. La verifica usa `rclone check`: confronta gli hash se sorgente e destinazione ne hanno uno in comune, altrimenti le dimensioni. Con «Decidi cosa copiare con checksum» rilegge il contenuto.
+
+### Da riga di comando
+
+```bash
+rsyncdl get admin@vm:/srv/dati backup@server2:/srv/backup --sudo --dest-mode auto
+```
+
+```bash
+rsyncdl get admin@vm:/srv/dati "smb://DOMINIO;utente@nas/share/backup" --sudo --dest-password-env SMB_PASS
+```
+
+```bash
+rsyncdl get admin@vm:/srv/dati webdavs://cloud.example.com/remote.php/dav/files/utente/backup --webdav-vendor nextcloud --dest-password-env DAV_PASS
+```
+
+```bash
+rsyncdl get admin@vm:/srv/dati s3://bucket/backup --s3-provider Other --s3-endpoint https://s3.example.com
+```
+
+Altri indirizzi accettati:
+- `sftp://utente@host/dir`;
+- `ftp://`, `ftpes://` (FTPS esplicito), `ftps://` (implicito);
+- `nfs://host/export/dir` (se montata);
+- `rclone:nome-remote:percorso`.
+
+Le chiavi S3 si leggono da `AWS_ACCESS_KEY_ID` e `AWS_SECRET_ACCESS_KEY`.
+
 ## Recuperare i dati di Nextcloud
 
 1. Collegati con *Usa sudo* (o con l'ACL di sola lettura), apri la scheda **Nextcloud** e premi **Rileva**. Il programma:
@@ -343,6 +423,7 @@ Progettata seguendo le WCAG 2.1/2.2 livello AA.
 ```text
 rsyncdl/
   core.py      motore: backend rsync, SSH, elenco remoto, lavori, Nextcloud, config (solo stdlib)
+  dest.py      destinazioni: server SSH (diretto/ponte), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
   cli.py       riga di comando
   gui.py       interfaccia PySide6
   theme.py     palette, icone SVG, foglio di stile, contrasti
@@ -369,6 +450,7 @@ python3 -m venv .venv
 - [rsync(1) — pagina man (Debian)](https://manpages.debian.org/trixie/rsync/rsync.1.en.html): opzioni e codici di uscita
 - [Nextcloud — Backup](https://docs.nextcloud.com/server/stable/admin_manual/maintenance/backup.html) e [comandi occ di sistema](https://docs.nextcloud.com/server/latest/admin_manual/occ_system.html): data directory e modalità manutenzione
 - [macOS Sequoia: rsync sostituito da openrsync (heise)](https://heise.de/-10350663) e [approfondimento di M. Tsai](https://mjtsai.com/blog/2025/06/06/sequoias-new-rsync/)
+- [Documentazione di rclone (sorgente su GitHub)](https://github.com/rclone/rclone/tree/master/docs/content): backend SFTP/SMB/FTP/WebDAV/S3, `rclone obscure`, `rclone check`, codici di uscita
 - [cwRsync](https://www.itefix.net/cwrsync/) e [MSYS2 — percorsi del filesystem](https://www.msys2.org/docs/filesystem-paths/)
 - [Qt ≥ 6.5 richiede libxcb-cursor0 (forum Qt)](https://forum.qt.io/topic/163623/library-problem-libxcb-cursor0-libxcb-cursor-dev/5)
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/): linee guida di accessibilità

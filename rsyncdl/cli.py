@@ -23,6 +23,7 @@ import threading
 import time
 
 from . import core, i18n
+from . import dest as dest_mod
 from .core import (
     APP_NAME,
     AppConfig,
@@ -237,10 +238,16 @@ def _apply_get_options(args: argparse.Namespace, cfg: AppConfig) -> TransferOpti
 def cmd_get(args: argparse.Namespace) -> int:
     ctx, path, cfg = make_ctx(args, args.source)
     opts = _apply_get_options(args, cfg)
-    dest = os.path.abspath(os.path.expanduser(args.dest))
     if not path:
         ctx.close()
         raise RsyncDlError(_("Indica il percorso remoto, es. utente@host:/var/www/nextcloud/data/alice"))
+    try:
+        dst = _destination_from_args(args)
+        plan = dest_mod.plan_destination(dst, ctx, args.rclone_path or cfg.rclone_path)
+    except RsyncDlError:
+        ctx.close()
+        raise
+    dest = plan.base_dir
     printer = _Printer(args.quiet)
     stop = threading.Event()
     maintenance_on = False
@@ -280,7 +287,7 @@ def cmd_get(args: argparse.Namespace) -> int:
             scan = core.scan_tree(ctx, path, filters, stop=stop)
             print(_("Da scaricare al massimo: {size} in {files} file", size=human_size(scan.total_bytes),
                     files=scan.files))
-            warn = core.check_free_space(dest, scan.total_bytes)
+            warn = core.check_free_space(dest, scan.total_bytes) if plan.engine == "rsync-local" else None
             if warn:
                 print(_("ATTENZIONE: ") + warn)
                 if not args.yes and sys.stdin.isatty():
@@ -298,13 +305,17 @@ def cmd_get(args: argparse.Namespace) -> int:
             is_dir = True
         except RsyncDlError:
             is_dir = False
-        if opts.split_dirs and is_dir:
-            jobs.extend(core.split_job(ctx, path, dest, scan, opts))
+        for note in plan.notes:
+            print("i " + note)
+        if opts.split_dirs and is_dir and plan.can_split:
+            jobs.extend(core.split_job(ctx, path, dest, scan, opts, plan.factory, remote_dest=plan.remote_dest))
         else:
-            jobs.append(TransferJob([path], dest, label=posixpath.basename(path.rstrip("/")) or "/"))
+            jobs.append(plan.factory([path], dest, label=posixpath.basename(path.rstrip("/")) or "/",
+                                     src_is_dir=is_dir))
         for j in jobs:
             printer.jobs[j.id] = j
-        print(_("Avvio {n} trasferimenti, {p} in parallelo -> {dest}", n=len(jobs), p=opts.parallel, dest=dest))
+        print(_("Avvio {n} trasferimenti, {p} in parallelo -> {dest}", n=len(jobs), p=opts.parallel,
+                dest=dst.label() if dst.kind != "local" else dest))
         t0 = time.monotonic()
 
         def run(j: TransferJob) -> core.JobResult:
@@ -346,7 +357,39 @@ def cmd_get(args: argparse.Namespace) -> int:
                 print(core.nc_maintenance(ctx, False))
             except RsyncDlError as exc:
                 print(_("ATTENZIONE: impossibile disattivare la manutenzione: {err}", err=exc), file=sys.stderr)
+        plan.close()
         ctx.close()
+
+
+def _destination_from_args(args: argparse.Namespace) -> dest_mod.Destination:
+    d = dest_mod.parse_dest_url(args.dest)
+    if args.dest_password_env:
+        d.password = os.environ.get(args.dest_password_env, "")
+        if not d.password:
+            raise RsyncDlError(_("La variabile {var} è vuota.", var=args.dest_password_env))
+    if args.dest_key:
+        d.identity = args.dest_key
+    if args.dest_mode:
+        d.ssh_mode = args.dest_mode
+    if args.dest_src_host:
+        d.src_host = args.dest_src_host
+    if args.dest_src_key:
+        d.src_key = args.dest_src_key
+    if args.dest_ssh:
+        d.ssh_program = args.dest_ssh
+    if args.dest_rsync:
+        d.rsync_program = args.dest_rsync
+    if args.insecure_tls:
+        d.insecure_tls = True
+    if args.webdav_vendor:
+        d.vendor = args.webdav_vendor
+    if d.kind == "s3":
+        d.s3_provider = args.s3_provider or "Other"
+        d.s3_endpoint = args.s3_endpoint or ""
+        d.s3_region = args.s3_region or ""
+        d.access_key = os.environ.get("AWS_ACCESS_KEY_ID", "")
+        d.secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+    return d
 
 
 def cmd_gui(_args: argparse.Namespace) -> int:
@@ -383,7 +426,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("get", help=_("scarica una cartella o un file"))
     p.add_argument("source", help=_("utente@host:/percorso  (o percorso, con --profile)"))
-    p.add_argument("dest", help=_("cartella locale di destinazione"))
+    p.add_argument("dest", help=_("destinazione: cartella locale oppure utente@server:/dir, smb://, nfs://, sftp://, "
+                                  "ftp:// ftpes:// ftps://, webdavs://, s3://bucket/dir, rclone:remote:dir"))
     _add_conn_args(p)
     t = p.add_argument_group(_("trasferimento"))
     t.add_argument("-j", "--jobs", type=int, default=1, help=_("rsync in parallelo (con --split)"))
@@ -402,6 +446,23 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--fast-start", action="store_true", help=_("niente --no-inc-recursive (%% meno precisa)"))
     t.add_argument("-y", "--yes", action="store_true", help=_("non chiedere conferme"))
     t.add_argument("-q", "--quiet", action="store_true")
+    d = p.add_argument_group(_("destinazione remota"))
+    d.add_argument("--dest-password-env", metavar="VAR", help=_("variabile d'ambiente con la password della "
+                                                                "destinazione"))
+    d.add_argument("--dest-key", help=_("chiave privata per la destinazione (ssh, sftp)"))
+    d.add_argument("--dest-mode", choices=["auto", "direct", "bridge"],
+                   help=_("server SSH: copia diretta tra i server o ponte tramite questo computer"))
+    d.add_argument("--dest-src-host", help=_("nome della VM come la raggiunge la destinazione (modalità diretta)"))
+    d.add_argument("--dest-src-key", help=_("chiave privata SULLA destinazione per entrare nella VM"))
+    d.add_argument("--dest-ssh", help=_("comando ssh sulla destinazione (predefinito: ssh)"))
+    d.add_argument("--dest-rsync", help=_("comando rsync sulla destinazione (predefinito: rsync)"))
+    d.add_argument("--webdav-vendor", choices=list(dest_mod.WEBDAV_VENDORS))
+    d.add_argument("--s3-provider", help=_("provider S3 (Other, AWS, Cloudflare, Wasabi, Minio...); chiavi da "
+                                           "AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY"))
+    d.add_argument("--s3-endpoint")
+    d.add_argument("--s3-region")
+    d.add_argument("--insecure-tls", action="store_true", help=_("accetta certificati non verificati (FTPS)"))
+    d.add_argument("--rclone-path", help=_("percorso di rclone (predefinito: dal PATH)"))
     n = p.add_argument_group("Nextcloud")
     n.add_argument("--nc-datadir", help=_("data directory (attiva il preset di esclusioni)"))
     n.add_argument("--nc-auto", action="store_true", help=_("cerca la data directory leggendo config.php"))

@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 # Exe senza console: stdout/stderr possono essere None e far crashare qualunque print().
 if sys.stdout is None:
@@ -115,6 +115,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import core, i18n, theme
+from . import dest as dest_mod
 from .core import (
     APP_NAME,
     AppConfig,
@@ -669,6 +670,305 @@ class LocalView(QTreeView):
         self.remoteDropped.emit(paths, self._target_dir(e.position().toPoint()))
 
 
+class DropFrame(QFrame):
+    """Area che accetta gli elementi trascinati dal pannello remoto."""
+
+    remoteDropped = Signal(list, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, e) -> None:
+        if e.mimeData().hasFormat(REMOTE_MIME):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e) -> None:
+        self.dragEnterEvent(e)
+
+    def dropEvent(self, e) -> None:
+        if not e.mimeData().hasFormat(REMOTE_MIME):
+            e.ignore()
+            return
+        paths = [p for p in bytes(e.mimeData().data(REMOTE_MIME)).decode("utf-8").split("\n") if p]
+        e.acceptProposedAction()
+        self.remoteDropped.emit(paths, "")
+
+
+S3_PROVIDERS = ["Other", "AWS", "Cloudflare", "Wasabi", "Minio", "Ceph", "DigitalOcean", "IDrive", "Scaleway",
+                "Storj", "Synology", "Outscale"]
+
+
+class DestForm(DropFrame):
+    """Modulo per le destinazioni remote (SSH, SMB, NFS, SFTP, FTP, WebDAV, S3, rclone)."""
+
+    # campi visibili per ciascun tipo
+    FIELDS: ClassVar[dict[str, set[str]]] = {
+        "ssh": {"host", "port", "user", "password", "identity", "path", "ssh_mode", "src_host", "src_key",
+                "rsync_program"},
+        "smb": {"host", "user", "password", "domain", "path"},
+        "nfs": {"host", "path"},
+        "sftp": {"host", "port", "user", "password", "identity", "path"},
+        "ftp": {"host", "port", "user", "password", "path", "ftp_tls", "insecure"},
+        "webdav": {"url", "vendor", "user", "password", "path"},
+        "s3": {"s3_provider", "s3_endpoint", "s3_region", "access_key", "secret_key", "path"},
+        "rclone": {"rclone_remote", "path"},
+    }
+
+    def __init__(self, win: MainWindow):
+        super().__init__()
+        self.win = win
+        self.kind = "ssh"
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(0, 0, 4, 0)
+        # destinazioni salvate
+        saved_row = QHBoxLayout()
+        self.saved = QComboBox()
+        self.saved.setMinimumWidth(160)
+        a11y(self.saved, _("Destinazioni salvate"), _("Scegli una destinazione salvata"))
+        self.saved.activated.connect(self._saved_chosen)
+        saved_row.addWidget(self.saved, 1)
+        saved_row.addWidget(push_button(_("Salva"), _("Salva questa destinazione (le password non vengono salvate)"),
+                                        self._save))
+        saved_row.addWidget(push_button(_("Elimina"), _("Elimina la destinazione salvata scelta"), self._delete))
+        v.addLayout(saved_row)
+        # indirizzo rapido
+        url_row = QHBoxLayout()
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("smb://nas/share/dir · sftp://user@host/dir · user@host:/dir · s3://bucket/dir")
+        a11y(self.url_edit, _("Indirizzo rapido"),
+             _("Scrivi la destinazione come indirizzo e premi Invio: compila i campi da solo. Esempi: "
+               "utente@server:/srv/backup, smb://nas/share/cartella, sftp://, ftpes://, webdavs://, s3://, "
+               "rclone:remote:percorso"))
+        self.url_edit.returnPressed.connect(self._apply_url)
+        url_row.addWidget(self.url_edit, 1)
+        url_row.addWidget(push_button(_("Compila"), _("Compila i campi dall'indirizzo"), self._apply_url))
+        v.addLayout(url_row)
+        self.formlay = QFormLayout()
+        self.formlay.setVerticalSpacing(8)
+        v.addLayout(self.formlay)
+        self.w: dict[str, QWidget] = {}
+
+        def line(key: str, label: str, desc: str, placeholder: str = "", password: bool = False) -> QLineEdit:
+            e = QLineEdit()
+            e.setPlaceholderText(placeholder)
+            if password:
+                e.setEchoMode(QLineEdit.EchoMode.Password)
+            form_row(self.formlay, label, e, desc)
+            self.w[key] = e
+            return e
+
+        line("host", _("&Server"), _("Nome o indirizzo IP del server di destinazione"), "nas.example.lan")
+        port = QSpinBox()
+        port.setRange(0, 65535)
+        port.setSpecialValueText(_("predefinita"))
+        port.setMaximumWidth(150)
+        form_row(self.formlay, _("P&orta"), port, _("Porta del servizio; «predefinita» usa quella standard"))
+        self.w["port"] = port
+        line("url", _("&URL WebDAV"), _("Indirizzo del server WebDAV, es. https://cloud.example.com"),
+             "https://cloud.example.com")
+        vendor = QComboBox()
+        for v_ in dest_mod.WEBDAV_VENDORS:
+            vendor.addItem(v_, v_)
+        form_row(self.formlay, _("&Tipo di server"), vendor, _("Tipo di server WebDAV: con nextcloud/owncloud "
+                                                                "si conservano date e checksum"))
+        self.w["vendor"] = vendor
+        line("user", _("U&tente"), _("Utente sul server di destinazione"))
+        line("password", _("Pass&word"), _("Password: resta solo in memoria, non viene mai salvata"), "",
+             password=True)
+        key_row = QWidget()
+        kl = QHBoxLayout(key_row)
+        kl.setContentsMargins(0, 0, 0, 0)
+        self.key_edit = QLineEdit()
+        self.key_edit.setPlaceholderText(_("chiave privata (opzionale)"))
+        kl.addWidget(self.key_edit, 1)
+        kl.addWidget(push_button(_("Sfoglia…"), _("Scegli il file della chiave privata"), self._browse_key))
+        lab = QLabel(_("C&hiave"))
+        lab.setBuddy(self.key_edit)
+        a11y(self.key_edit, _("Chiave privata"), _("Chiave privata per entrare nella destinazione"))
+        self.formlay.addRow(lab, key_row)
+        self.w["identity"] = key_row
+        line("domain", _("&Dominio"), _("Dominio Windows/Active Directory (opzionale)"), "WORKGROUP")
+        tls = QComboBox()
+        for k, t in (("explicit", _("FTPS esplicito (consigliato)")), ("implicit", _("FTPS implicito")),
+                     ("none", _("Nessuna cifratura (sconsigliato)"))):
+            tls.addItem(t, k)
+        form_row(self.formlay, _("Ci&fratura"), tls, _("Cifratura della connessione FTP"))
+        self.w["ftp_tls"] = tls
+        insecure = QCheckBox(_("Accetta certificati non verificati (self-signed)"))
+        a11y(insecure, insecure.text(), _("Solo per server interni con certificato autofirmato"))
+        self.formlay.addRow("", insecure)
+        self.w["insecure"] = insecure
+        prov = QComboBox()
+        prov.setEditable(True)
+        prov.addItems(S3_PROVIDERS)
+        form_row(self.formlay, _("&Provider S3"), prov, _("Fornitore S3 (Other per MinIO, Ceph, Garage e altri "
+                                                          "compatibili)"))
+        self.w["s3_provider"] = prov
+        line("s3_endpoint", _("&Endpoint"), _("Endpoint S3, es. https://s3.example.com (vuoto per AWS)"))
+        line("s3_region", _("Re&gione"), _("Regione S3, es. eu-south-1 (opzionale)"))
+        line("access_key", _("Access &key"), _("Access key ID; vuoto = credenziali dall'ambiente (AWS_*)"))
+        line("secret_key", _("Secret ke&y"), _("Secret access key: resta solo in memoria"), "", password=True)
+        line("rclone_remote", _("&Remote rclone"), _("Nome di un remote configurato con «rclone config», "
+                                                     "es. backup:"), "backup:")
+        line("path", _("&Percorso"), _("Cartella sulla destinazione. SMB: share/cartella; S3: bucket/cartella; "
+                                       "SSH/NFS: percorso assoluto"), "/srv/backup")
+        mode = QComboBox()
+        for k, t in (("auto", _("Automatica: diretta se possibile, altrimenti ponte")),
+                     ("direct", _("Diretta: la destinazione si collega alla VM")),
+                     ("bridge", _("Ponte: tunnel SSH attraverso questo computer"))):
+            mode.addItem(t, k)
+        form_row(self.formlay, _("&Modalità"), mode, _("Come la destinazione raggiunge la VM. In entrambi i casi "
+                                                       "i dati non vengono scritti sul disco di questo computer"))
+        self.w["ssh_mode"] = mode
+        line("src_host", _("VM vista dalla destinazione"), _("Nome o IP della VM come lo raggiunge la destinazione "
+                                                             "(vuoto = lo stesso usato da qui)"))
+        line("src_key", _("Chiave sulla destinazione"), _("Percorso di una chiave privata SULLA destinazione per "
+                                                          "entrare nella VM. Vuoto = si inoltra il tuo agente SSH "
+                                                          "(ssh-add)"))
+        line("rsync_program", _("rsync sulla destinazione"), _("Comando rsync sul server di destinazione"), "rsync")
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(push_button(_("Prova destinazione"), _("Controlla che la destinazione sia raggiungibile e "
+                                                                 "scrivibile, e quale metodo verrà usato"),
+                                      self.win.test_destination, "plug"))
+        btn_row.addStretch(1)
+        v.addLayout(btn_row)
+        self.info = muted_label(_("Trascina qui gli elementi dal pannello remoto, oppure premi Ctrl+D."))
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        v.addWidget(self.info)
+        v.addStretch(1)
+        self.reload_saved()
+
+    # -- campi ---------------------------------------------------------------- #
+    def set_kind(self, kind: str) -> None:
+        self.kind = kind
+        visible = self.FIELDS.get(kind, set())
+        for key, widget in self.w.items():
+            self.formlay.setRowVisible(widget, key in visible)
+        port: QSpinBox = self.w["port"]  # type: ignore[assignment]
+        port.setSpecialValueText(_("predefinita"))
+        self.reload_saved()
+
+    def _text(self, key: str) -> str:
+        w = self.w[key]
+        return w.text().strip() if isinstance(w, QLineEdit) else ""
+
+    def dump(self) -> dest_mod.Destination:
+        mode: QComboBox = self.w["ssh_mode"]  # type: ignore[assignment]
+        tls: QComboBox = self.w["ftp_tls"]  # type: ignore[assignment]
+        vendor: QComboBox = self.w["vendor"]  # type: ignore[assignment]
+        prov: QComboBox = self.w["s3_provider"]  # type: ignore[assignment]
+        port: QSpinBox = self.w["port"]  # type: ignore[assignment]
+        insecure: QCheckBox = self.w["insecure"]  # type: ignore[assignment]
+        pw: QLineEdit = self.w["password"]  # type: ignore[assignment]
+        sk: QLineEdit = self.w["secret_key"]  # type: ignore[assignment]
+        d = dest_mod.Destination(
+            kind=self.kind, name=self.saved.currentText() if self.saved.currentIndex() > 0 else "",
+            path=self._text("path"), host=self._text("host"), port=port.value(), user=self._text("user"),
+            identity=self.key_edit.text().strip(), domain=self._text("domain"), ssh_mode=mode.currentData(),
+            src_host=self._text("src_host"), src_key=self._text("src_key"),
+            rsync_program=self._text("rsync_program") or "rsync", ftp_tls=tls.currentData(),
+            insecure_tls=insecure.isChecked(), url=self._text("url"), vendor=vendor.currentData(),
+            s3_provider=prov.currentText().strip() or "Other", s3_endpoint=self._text("s3_endpoint"),
+            s3_region=self._text("s3_region"), access_key=self._text("access_key"),
+            rclone_remote=self._text("rclone_remote"), password=pw.text(), secret_key=sk.text(),
+        )
+        if d.kind == "rclone" and d.rclone_remote and not d.rclone_remote.endswith(":"):
+            d.rclone_remote += ":"
+        return d
+
+    def load(self, d: dest_mod.Destination) -> None:
+        for key in ("path", "host", "user", "domain", "src_host", "src_key", "rsync_program", "url", "s3_endpoint",
+                    "s3_region", "access_key", "rclone_remote"):
+            w = self.w[key]
+            if isinstance(w, QLineEdit):
+                w.setText(str(getattr(d, key) or ""))
+        if d.password:
+            self.w["password"].setText(d.password)  # type: ignore[attr-defined]
+        self.key_edit.setText(d.identity)
+        self.w["port"].setValue(int(d.port or 0))  # type: ignore[attr-defined]
+        for key, value in (("ssh_mode", d.ssh_mode), ("ftp_tls", d.ftp_tls), ("vendor", d.vendor)):
+            combo: QComboBox = self.w[key]  # type: ignore[assignment]
+            combo.setCurrentIndex(max(0, combo.findData(value)))
+        self.w["s3_provider"].setCurrentText(d.s3_provider)  # type: ignore[attr-defined]
+        self.w["insecure"].setChecked(d.insecure_tls)  # type: ignore[attr-defined]
+
+    def _apply_url(self) -> None:
+        try:
+            d = dest_mod.parse_dest_url(self.url_edit.text())
+        except RsyncDlError as exc:
+            self.win.error(_("Indirizzo non valido"), str(exc))
+            return
+        if d.kind == "local":
+            self.win.local_pane.set_kind("local")
+            self.win.local_pane.navigate(d.path)
+            return
+        self.win.local_pane.set_kind(d.kind)
+        self.load(d)
+
+    def _browse_key(self) -> None:
+        fn, _filter = QFileDialog.getOpenFileName(self, _("Chiave privata SSH"), str(Path.home() / ".ssh"))
+        if fn:
+            self.key_edit.setText(fn)
+
+    # -- destinazioni salvate --------------------------------------------------- #
+    def reload_saved(self) -> None:
+        self.saved.blockSignals(True)
+        cur = self.saved.currentText()
+        self.saved.clear()
+        self.saved.addItem(_("(nuova destinazione)"))
+        for d in self.win.cfg.destinations:
+            if d.get("kind") == self.kind:
+                self.saved.addItem(ICONS.get("server"), str(d.get("name", "")))
+        idx = self.saved.findText(cur)
+        self.saved.setCurrentIndex(max(0, idx))
+        self.saved.blockSignals(False)
+
+    def _saved_chosen(self, idx: int) -> None:
+        if idx <= 0:
+            return
+        name = self.saved.itemText(idx)
+        for d in self.win.cfg.destinations:
+            if d.get("name") == name and d.get("kind") == self.kind:
+                self.load(dest_mod.Destination.from_dict(d))
+                self.win.cfg.last_destination = name
+
+    def _save(self) -> None:
+        d = self.dump()
+        default = d.name or d.label()
+        name, ok = QInputDialog.getText(self, _("Salva destinazione"), _("Nome:"), text=default)
+        if not ok or not name.strip():
+            return
+        d.name = name.strip()
+        self.win.cfg.destinations = [x for x in self.win.cfg.destinations
+                                     if not (x.get("name") == d.name and x.get("kind") == d.kind)]
+        self.win.cfg.destinations.append(d.to_dict())
+        self.win.cfg.last_destination = d.name
+        self.win.save_config()
+        self.reload_saved()
+        self.saved.setCurrentIndex(max(0, self.saved.findText(d.name)))
+        self.win.status(_("Destinazione «{name}» salvata (senza password).", name=d.name))
+
+    def _delete(self) -> None:
+        if self.saved.currentIndex() <= 0:
+            return
+        name = self.saved.currentText()
+        self.win.cfg.destinations = [x for x in self.win.cfg.destinations
+                                     if not (x.get("name") == name and x.get("kind") == self.kind)]
+        self.win.save_config()
+        self.reload_saved()
+
+
 class LocalPane(QFrame):
     def __init__(self, win: MainWindow, start: str):
         super().__init__()
@@ -681,7 +981,14 @@ class LocalPane(QFrame):
         self._head_icon = QLabel()
         self._head_icon.setPixmap(ICONS.get("laptop", "accent").pixmap(22, 22))
         head.addWidget(self._head_icon)
-        head.addWidget(title_label(_("Locale (questo computer)")))
+        head.addWidget(title_label(_("Destinazione")))
+        self.kind_combo = QComboBox()
+        for k in dest_mod.KINDS:
+            self.kind_combo.addItem(_(dest_mod.KIND_LABELS[k]), k)
+        a11y(self.kind_combo, _("Tipo di destinazione"),
+             _("Dove finiscono i file: questo computer, una share di rete o un altro server. I dati vanno "
+               "direttamente a destinazione, senza essere salvati qui e poi ricopiati."))
+        head.addWidget(self.kind_combo)
         self.badge = QLabel("")
         self.badge.setObjectName("badge")
         head.addWidget(self.badge)
@@ -704,7 +1011,11 @@ class LocalPane(QFrame):
                                   self.browse))
         bar.addWidget(tool_button("external", _("Apri nel file manager"),
                                   _("Apri la cartella nel file manager del sistema"), self.open_external))
-        lay.addLayout(bar)
+        local_page = QWidget()
+        lp = QVBoxLayout(local_page)
+        lp.setContentsMargins(0, 0, 0, 0)
+        lp.setSpacing(8)
+        lp.addLayout(bar)
         self.fs = QFileSystemModel()
         self._provider = ThemedIconProvider()
         self.fs.setIconProvider(self._provider)
@@ -725,10 +1036,34 @@ class LocalPane(QFrame):
         a11y(self.view, _("File locali"),
              _("Invio o doppio clic per aprire una cartella. Rilascia qui gli elementi trascinati dal "
                "pannello remoto: finiscono nella cartella sotto il mouse o in quella aperta."))
-        lay.addWidget(self.view, 1)
+        lp.addWidget(self.view, 1)
         self.free = muted_label()
-        lay.addWidget(self.free)
+        lp.addWidget(self.free)
+        self.form = DestForm(win)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(local_page)
+        self.stack.addWidget(self.form)
+        lay.addWidget(self.stack, 1)
+        self.kind_combo.currentIndexChanged.connect(self._kind_changed)
         self.navigate(start if start and os.path.isdir(start) else str(Path.home()))
+
+    def dest_kind(self) -> str:
+        return self.kind_combo.currentData() or "local"
+
+    def set_kind(self, kind: str) -> None:
+        idx = self.kind_combo.findData(kind)
+        if idx >= 0:
+            self.kind_combo.setCurrentIndex(idx)
+
+    def _kind_changed(self, _idx: int) -> None:
+        kind = self.dest_kind()
+        self.stack.setCurrentIndex(0 if kind == "local" else 1)
+        if kind != "local":
+            self.form.set_kind(kind)
+            self.badge.hide()
+        else:
+            self.update_free()
+        self.win.fade(self.stack.currentWidget())
 
     def recolor(self) -> None:
         self._head_icon.setPixmap(ICONS.get("laptop", "accent").pixmap(22, 22))
@@ -757,6 +1092,7 @@ class LocalPane(QFrame):
             return
         self.free.setText(_("Spazio libero: {free} su {total}", free=human_size(u.free), total=human_size(u.total)))
         self.badge.setText(_("{free} liberi", free=human_size(u.free)))
+        self.badge.setVisible(self.dest_kind() == "local")
 
     def go_up(self) -> None:
         parent = os.path.dirname(os.path.normpath(self.cwd()))
@@ -829,7 +1165,7 @@ class JobsModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             running = j.status == "running"
             values = [
-                j.label, j.dest_dir, human_size(j.size_hint) if j.size_hint is not None else "…",
+                j.label, j.dest_label, human_size(j.size_hint) if j.size_hint is not None else "…",
                 j.progress.percent, j.progress.speed if running else "", j.progress.eta if running else "",
                 self.status_text(j), j.progress.current_file if j.status in ("running", "retrying") else "",
             ]
@@ -837,7 +1173,7 @@ class JobsModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.AccessibleTextRole and col == 3:
             return _("{pct} per cento", pct=j.progress.percent)
         if role == Qt.ItemDataRole.ToolTipRole:
-            lines = [_("Sorgente: {src}", src=", ".join(j.sources)), _("Destinazione: {dst}", dst=j.dest_dir)]
+            lines = [_("Sorgente: {src}", src=", ".join(j.sources)), _("Destinazione: {dst}", dst=j.dest_label)]
             if j.result:
                 lines.append(_("Esito: {msg} (tentativi: {n})", msg=j.result.message, n=j.result.attempts))
                 lines.append(_("Log: {path}", path=j.result.log_path))
@@ -1262,6 +1598,10 @@ class BackendDialog(QDialog):
         form_row(f, _("&rsync personalizzato"), self.rsync,
                  _("Percorso di rsync da usare al posto di quello trovato (es. /opt/homebrew/bin/rsync)"))
         form_row(f, _("&ssh personalizzato"), self.ssh, _("Percorso del client ssh da usare"))
+        self.rclone = QLineEdit(parent.cfg.rclone_path)
+        self.rclone.setPlaceholderText(_("vuoto = rclone dal PATH"))
+        form_row(f, _("r&clone"), self.rclone, _("Percorso di rclone, usato per FTP, SFTP, WebDAV, S3 e SMB non "
+                                                 "montate"))
         cl.addLayout(f)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept)
@@ -1322,6 +1662,7 @@ class MainWindow(QMainWindow):
         self.remote_home = ""
         self.maintenance_on = False
         self._space_warned: set[str] = set()
+        self._plans: list[dest_mod.DestinationPlan] = []
         self._anims: list[QPropertyAnimation] = []
         self.colors = theme.apply(QApplication.instance(), cfg.theme)  # type: ignore[arg-type]
         ICONS.recolor(self.colors)
@@ -1339,6 +1680,7 @@ class MainWindow(QMainWindow):
         self.remote_pane.downloadRequested.connect(self.download)
         self.remote_pane.sizeRequested.connect(self.compute_size)
         self.local_pane.view.remoteDropped.connect(self.download)
+        self.local_pane.form.remoteDropped.connect(self.download)
 
         panes = QSplitter(Qt.Orientation.Horizontal)
         panes.setChildrenCollapsible(False)
@@ -1926,6 +2268,7 @@ class MainWindow(QMainWindow):
             self.cfg.backend_kind = d.kind.currentData() or ""
             self.cfg.custom_rsync = d.rsync.text().strip()
             self.cfg.custom_ssh = d.ssh.text().strip()
+            self.cfg.rclone_path = d.rclone.text().strip()
             self.save_config()
             self._init_backend()
 
@@ -2023,13 +2366,22 @@ class MainWindow(QMainWindow):
         if not paths:
             self.status(_("Seleziona prima file o cartelle nel pannello remoto."))
             return
-        dest = dest or self.local_pane.cwd()
         known = dict(self.remote_pane.entries)
-        opts = self.cfg.options
+        items = [(p, known[p].is_dir if p in known else True, known[p].size if p in known else None) for p in paths]
         self.tabs.setCurrentIndex(0)
-        for p in paths:
-            e = known.get(p)
-            is_dir = e.is_dir if e else True
+        kind = self.local_pane.dest_kind()
+        if kind == "local" or dest:
+            self._download_local(items, dest or self.local_pane.cwd())
+        else:
+            self._download_to_destination(items, self.local_pane.form.dump())
+        self.status(_("1 elemento aggiunto alla coda") if len(paths) == 1
+                    else _("{n} elementi aggiunti alla coda", n=len(paths)))
+
+    def _download_local(self, items: list[tuple[str, bool, int | None]], dest: str) -> None:
+        ctx = self.ctx
+        assert ctx is not None
+        opts = self.cfg.options
+        for p, is_dir, size in items:
             if is_dir and opts.split_dirs and opts.parallel > 1:
                 self.log(_("Divido {path} in sottocartelle…", path=p))
                 snap = TransferOptions.from_dict(opts.to_dict())
@@ -2037,10 +2389,65 @@ class MainWindow(QMainWindow):
                                                              core.scan_tree(ctx, p, self._filters_for(p)), snap),
                        self._enqueue, lambda m: self.error(_("Divisione cartella"), m))
             else:
-                job = TransferJob([p], dest, size_hint=None if is_dir else (e.size if e else None))
-                self._enqueue([job], scan=is_dir)
-        self.status(_("1 elemento aggiunto alla coda") if len(paths) == 1
-                    else _("{n} elementi aggiunti alla coda", n=len(paths)))
+                self._enqueue([TransferJob([p], dest, size_hint=None if is_dir else size, src_is_dir=is_dir)],
+                              scan=is_dir)
+
+    def _download_to_destination(self, items: list[tuple[str, bool, int | None]], d: dest_mod.Destination) -> None:
+        ctx = self.ctx
+        assert ctx is not None
+        opts = TransferOptions.from_dict(self.cfg.options.to_dict())
+        self.log(_("Preparo la destinazione {dest}…", dest=d.label()))
+
+        def work() -> tuple[dest_mod.DestinationPlan, list[tuple[list[TransferJob], bool]]]:
+            plan = dest_mod.plan_destination(d, ctx, self.cfg.rclone_path)
+            batches = []
+            for p, is_dir, size in items:
+                if is_dir and plan.can_split and opts.split_dirs and opts.parallel > 1:
+                    scan = core.scan_tree(ctx, p, self._filters_for(p))
+                    batches.append((core.split_job(ctx, p, plan.base_dir, scan, opts, plan.factory,
+                                                   remote_dest=plan.remote_dest), False))
+                else:
+                    job = plan.factory([p], plan.base_dir, size_hint=None if is_dir else size, src_is_dir=is_dir)
+                    batches.append(([job], is_dir))
+            return plan, batches
+
+        def done(res: tuple[dest_mod.DestinationPlan, list[tuple[list[TransferJob], bool]]]) -> None:
+            plan, batches = res
+            self._plans.append(plan)
+            for note in plan.notes:
+                self.log("i " + note)
+            for jobs, scan in batches:
+                self._enqueue(jobs, scan=scan)
+
+        run_bg(work, done, lambda m: self.error(_("Destinazione"), m))
+
+    def test_destination(self) -> None:
+        ctx = self.ctx
+        if not ctx:
+            self.error(_("Destinazione"), _("Collegati prima alla VM: la prova controlla anche il percorso tra la VM "
+                                           "e la destinazione."))
+            return
+        d = self.local_pane.form.dump()
+        self.local_pane.form.info.setText(_("Prova in corso…"))
+
+        def work() -> list[str]:
+            plan = dest_mod.plan_destination(d, ctx, self.cfg.rclone_path)
+            try:
+                return dest_mod.test_destination(plan, ctx, self.cfg.rclone_path)
+            finally:
+                plan.close()
+
+        def done(lines: list[str]) -> None:
+            text = "✔ " + "\n".join(lines)
+            self.local_pane.form.info.setText(text)
+            self.log(_("Prova destinazione: ") + " | ".join(lines))
+            self.status(_("Destinazione pronta ✔"))
+
+        def fail(msg: str) -> None:
+            self.local_pane.form.info.setText("✖ " + msg)
+            self.error(_("Destinazione"), msg)
+
+        run_bg(work, done, fail)
 
     def _filters_for(self, path: str) -> list[str]:
         ctx = self.ctx
@@ -2074,7 +2481,7 @@ class MainWindow(QMainWindow):
     def _check_space(self) -> None:
         pending: dict[str, int] = {}
         for j in self.queue.model.jobs:
-            if j.status in ("queued", "running", "retrying", "paused") and j.size_hint:
+            if j.status in ("queued", "running", "retrying", "paused") and j.size_hint and j.engine == "rsync":
                 pending[j.dest_dir] = pending.get(j.dest_dir, 0) + int(j.size_hint * (100 - j.progress.percent) / 100)
         for d, need in pending.items():
             msg = core.check_free_space(d, need)
@@ -2277,6 +2684,8 @@ class MainWindow(QMainWindow):
         self._maintenance_off_sync()
         if self.ctx:
             self.ctx.close()
+        for plan in self._plans:
+            plan.close()
         self.save_config()
         e.accept()
 

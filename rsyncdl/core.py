@@ -16,7 +16,8 @@ una VM Nextcloud senza FTP) usando rsync locale. Il motore:
   elenco degli utenti, preset di esclusioni (anteprime, cache, upload a pezzi),
   rilevamento della cifratura lato server, modalità manutenzione via ``occ``;
 * gira su Linux (qualsiasi distro), macOS (rsync 3.x di Homebrew) e Windows
-  (cwRsync, MSYS2 o WSL, con conversione automatica dei percorsi).
+  (cwRsync, MSYS2 o WSL, con conversione automatica dei percorsi);
+* scrive anche su altre destinazioni senza passare dal disco locale (vedi dest.py).
 
 Non cancella mai nulla in locale né sul server: non usa ``--delete``.
 
@@ -24,6 +25,15 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.1.0 - 2026-12-02
+    Aggiunto: destinazioni remote senza passare dal disco locale. Server SSH (rsync lanciato
+    sulla destinazione, copia diretta o ponte con tunnel SSH), share SMB/NFS montate o UNC con
+    opzioni adatte al filesystem, SFTP, FTP/FTPS, WebDAV, S3, SMB non montate e remote rclone
+    (rclone in streaming, lettura dalla VM via SFTP anche con sudo). Destinazioni salvate,
+    prova della destinazione, indirizzi rapidi (smb://, sftp://, s3://...) anche da CLI.
+    Modificato: ciclo di trasferimento comune a tutti i trasporti; rilevamento del filesystem
+    di destinazione (SMB, FAT, exFAT, NTFS) con --modify-window e link saltati.
+
 1.0.0 - 2026-12-02
     Aggiunto: prima versione. Backend Linux/macOS/cwRsync/MSYS2/WSL, navigazione
     remota via rsync --list-only, coda di download con retry e ripresa, divisione
@@ -56,7 +66,7 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __build_date__ = "2026-12-02"
 
 IS_WINDOWS = os.name == "nt"
@@ -1076,14 +1086,122 @@ def _terminate(proc: subprocess.Popen) -> None:
             pass
 
 
-class TransferJob:
-    """Un download: una o più sorgenti remote verso una cartella locale."""
+# --------------------------------------------------------------------------- #
+# Filesystem della destinazione: opzioni rsync adatte                            #
+# --------------------------------------------------------------------------- #
+# Caratteri e nomi che Windows (e quindi share SMB su Windows, NTFS, FAT, exFAT) non accetta.
+_WIN_BAD_CHARS = set('<>:"\\|?*') | {chr(i) for i in range(32)}
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+FS_SMB = ("cifs", "smb", "smb2", "smb3", "smbfs")
+FS_FAT = ("vfat", "msdos", "fat", "fat32", "exfat")
+FS_WINDOWS_NAMES = FS_SMB + FS_FAT + ("ntfs", "ntfs3", "fuseblk", "ntfs-3g")
 
+
+def windows_invalid_name(name: str) -> bool:
+    """True se il nome di file non è accettato da Windows/SMB/FAT/NTFS."""
+    if not name or name in (".", ".."):
+        return False
+    if any(c in _WIN_BAD_CHARS for c in name) or name.endswith((" ", ".")):
+        return True
+    return name.split(".")[0].upper() in _WIN_RESERVED
+
+
+def _mount_table() -> list[tuple[str, str, str]]:
+    """(dispositivo, punto di mount, tipo) dei filesystem montati; vuoto se non ricavabile."""
+    rows: list[tuple[str, str, str]] = []
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3:
+                    mnt = parts[1].replace("\\040", " ")
+                    rows.append((parts[0].replace("\\040", " "), mnt, parts[2]))
+        return rows
+    except OSError:
+        pass
+    if IS_MACOS:
+        try:
+            out = subprocess.run(["mount"], capture_output=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return rows
+        for line in _decode(out).splitlines():
+            m = re.match(r"^(.+?) on (.+?) \(([^,)]+)", line)
+            if m:
+                rows.append((m.group(1), m.group(2), m.group(3)))
+    return rows
+
+
+def detect_fs(path: str) -> str:
+    """Tipo di filesystem della cartella locale (es. ext4, cifs, nfs4, vfat, ntfs); '' se ignoto."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    if IS_WINDOWS:
+        if p.startswith(("\\\\", "//")):
+            return "smb"
+        try:
+            import ctypes
+
+            root = os.path.splitdrive(p)[0] + "\\"
+            name = ctypes.create_unicode_buffer(64)
+            if ctypes.windll.kernel32.GetVolumeInformationW(root, None, 0, None, None, None, name, 64):
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(root)
+                return "smb" if drive_type == 4 else name.value.lower()  # 4 = DRIVE_REMOTE
+        except (AttributeError, OSError):
+            pass
+        return ""
+    best = ("", "", "")
+    real = os.path.realpath(p)
+    for dev, mnt, fstype in _mount_table():
+        if (real == mnt or real.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best[1]):
+            best = (dev, mnt, fstype)
+    fstype = best[2].lower()
+    if fstype.startswith("fuse.") and ("gvfs" in fstype or "smb" in best[0].lower()):
+        return "smb"
+    return fstype
+
+
+def fs_tuning(fstype: str, opts: TransferOptions) -> tuple[list[str], list[str]]:
+    """Opzioni rsync e note per il filesystem di destinazione."""
+    args: list[str] = []
+    notes: list[str] = []
+    fs = fstype.lower()
+    if fs in FS_SMB or fs in FS_FAT:
+        # date con risoluzione grossolana (FAT: 2 s): senza tolleranza rsync ricopierebbe tutto
+        args.append("--modify-window=1")
+        # link simbolici non supportati: si saltano invece di generare errori
+        args.append("--no-links")
+        if opts.preserve:
+            args += ["--no-perms", "--no-owner", "--no-group"]
+        notes.append(_("Destinazione {fs}: date con tolleranza di 1 s, link simbolici saltati, "
+                       "permessi Unix ignorati.", fs=fs))
+    if fs in ("vfat", "msdos", "fat", "fat32"):
+        args.append("--max-size=4294967295")
+        notes.append(_("FAT32: i file da 4 GiB in su non possono essere scritti e vengono saltati."))
+    if fs in FS_WINDOWS_NAMES:
+        notes.append(_("I nomi con caratteri non ammessi da Windows (< > : \" \\ | ? *) non potranno essere "
+                       "scritti: rsync li segnala nel log e il trasferimento termina «con avvisi»."))
+    return args, notes
+
+
+# --------------------------------------------------------------------------- #
+# Lavori di trasferimento: ciclo comune + trasporto rsync locale                #
+# --------------------------------------------------------------------------- #
+class TransferJob:
+    """Un download: una o più sorgenti remote verso una destinazione.
+
+    Questa classe è il trasporto «rsync verso cartella locale» (comprese le share SMB/NFS montate)
+    e contiene il ciclo comune a tutti i trasporti: tentativi con attesa crescente, pausa,
+    annullamento, esito. I trasporti verso altre destinazioni (dest.py) sostituiscono i metodi
+    _prepare, _exit_policy, _handle_line, _on_stop e verify.
+    """
+
+    engine = "rsync"
     _ids = 0
     _ids_lock = threading.Lock()
 
     def __init__(self, sources: Sequence[str], dest_dir: str, label: str = "", contents: bool = False,
-                 extra_filters: Sequence[str] = (), size_hint: int | None = None):
+                 extra_filters: Sequence[str] = (), size_hint: int | None = None, src_is_dir: bool = True):
         with TransferJob._ids_lock:
             TransferJob._ids += 1
             self.id = TransferJob._ids
@@ -1095,71 +1213,132 @@ class TransferJob:
         self.extra_filters = list(extra_filters)
         self.label = label or (posixpath.basename(self.sources[0].rstrip("/")) or self.sources[0])
         self.size_hint = size_hint
+        self.src_is_dir = src_is_dir
         self.status = "queued"
         self.progress = Progress()
         self.result: JobResult | None = None
         self.verified = False
+        self.notes: list[str] = []
         self._proc: subprocess.Popen | None = None
         self._stop = threading.Event()
         self._pause = False
 
-    def build_argv(self, ctx: SshContext, opts: TransferOptions, log_file: str | None = None,
-                   verify: bool = False) -> list[str]:
-        b = ctx.backend
-        argv = ctx.rsync_base()
-        # -rlt: ricorsivo, link simbolici, date; i permessi seguono l'umask locale
-        argv += ["-a"] if opts.preserve else ["-rlt"]
+    # -- descrizione ---------------------------------------------------------- #
+    @property
+    def dest_label(self) -> str:
+        return self.dest_dir
+
+    # -- opzioni rsync comuni (anche per rsync lanciato su un server remoto) --- #
+    def rsync_options(self, opts: TransferOptions, datadir: str, verify: bool = False,
+                      log_file_arg: str | None = None, fs_args: Sequence[str] = ()) -> list[str]:
+        # -rlt: ricorsivo, link simbolici, date; i permessi seguono l'umask della destinazione
+        args = ["-a"] if opts.preserve else ["-rlt"]
         if opts.acls_xattrs:
-            argv += ["-A", "-X"]
-        argv += ["-8", "--outbuf=L"]
+            args += ["-A", "-X"]
+        args += ["-8", "--outbuf=L"]
         if verify:
-            argv += ["--dry-run", "--checksum", "--itemize-changes", "--out-format=%i %n"]
+            args += ["--dry-run", "--checksum", "--itemize-changes", "--out-format=%i %n"]
         else:
-            argv += [f"--partial-dir={opts.partial_dir}", "--info=progress2,name1,stats2", "--no-h"]
+            args += [f"--partial-dir={opts.partial_dir}", "--info=progress2,name1,stats2", "--no-h"]
             if opts.full_scan:
-                argv.append("--no-inc-recursive")
+                args.append("--no-inc-recursive")
             if opts.append_verify:
-                argv.append("--append-verify")
+                args.append("--append-verify")
             if opts.checksum:
-                argv.append("--checksum")
+                args.append("--checksum")
             if opts.whole_file:
-                argv.append("--whole-file")
+                args.append("--whole-file")
             if opts.compress:
-                argv.append("--compress")  # rsync >= 3.2 negozia zstd/lz4 da solo
+                args.append("--compress")  # rsync >= 3.2 negozia zstd/lz4 da solo
             if opts.preallocate:
-                argv.append("--preallocate")
+                args.append("--preallocate")
             if opts.bwlimit.strip():
-                argv.append(f"--bwlimit={check_bwlimit(opts.bwlimit)}")
+                args.append(f"--bwlimit={check_bwlimit(opts.bwlimit)}")
             if opts.dry_run:
-                argv.append("--dry-run")
-            if log_file:
-                argv.append(f"--log-file={b.local_path(log_file)}")
+                args.append("--dry-run")
+            if log_file_arg:
+                args.append(f"--log-file={log_file_arg}")
         if opts.timeout:
-            argv.append(f"--timeout={int(opts.timeout)}")
-        argv += self.extra_filters
-        datadir = ctx.profile.nc_datadir
+            args.append(f"--timeout={int(opts.timeout)}")
+        args += list(fs_args)
+        args += self.extra_filters
         seen = set()
         for src in self.sources:
             for rule in nc_excludes_for(src, datadir, opts, contents=self.contents):
                 if rule not in seen:
                     seen.add(rule)
-                    argv.append(f"--exclude={rule}")
-        argv += [f"--exclude={pat.strip()}" for pat in opts.excludes if pat.strip()]
+                    args.append(f"--exclude={rule}")
+        args += [f"--exclude={pat.strip()}" for pat in opts.excludes if pat.strip()]
         if opts.extra_args.strip():
-            argv += shlex.split(opts.extra_args)
-        argv.append("--")
+            args += shlex.split(opts.extra_args)
+        return args
+
+    def source_specs(self, remote: Callable[[str], str]) -> list[str]:
+        specs = []
         for i, src in enumerate(self.sources):
             s = (src.rstrip("/") + ("/" if self.contents else "")) or "/"
-            argv.append(ctx.remote(s) if i == 0 else ":" + s)
+            specs.append(remote(s) if i == 0 else ":" + s)
+        return specs
+
+    def build_argv(self, ctx: SshContext, opts: TransferOptions, log_file: str | None = None,
+                   verify: bool = False) -> list[str]:
+        b = ctx.backend
+        fs_args, notes = fs_tuning(detect_fs(self.dest_dir), opts)
+        self.notes = notes
+        argv = ctx.rsync_base()
+        argv += self.rsync_options(opts, ctx.profile.nc_datadir, verify=verify,
+                                   log_file_arg=b.local_path(log_file) if log_file else None, fs_args=fs_args)
+        argv.append("--")
+        argv += self.source_specs(ctx.remote)
         argv.append(b.local_path(self.dest_dir).rstrip("/") + "/")
         return argv
 
+    # -- ganci dei trasporti ---------------------------------------------------- #
+    writes_own_log = False  # True: il programma scrive il log (il trasporto non ha --log-file locale)
+
+    def _prepare(self, ctx: SshContext, opts: TransferOptions, log_file: str,
+                 attempt: int) -> tuple[list[str], dict[str, str]]:
+        os.makedirs(self.dest_dir, exist_ok=True)
+        return self.build_argv(ctx, opts, log_file=log_file), ctx.env()
+
+    def _exit_policy(self, rc: int, retried_once: bool) -> tuple[str, str]:
+        """('done'|'warning'|'failed'|'retry', messaggio)."""
+        if rc == 0:
+            return "done", ""
+        if rc in WARNING_EXIT:
+            return "warning", _("Completato con avvisi: ") + exit_text(rc)
+        if rc in RETRYABLE_EXIT or (rc in RETRY_ONCE_EXIT and not retried_once):
+            return "retry", exit_text(rc)
+        msg = _("Errore rsync {rc}: {text}", rc=rc, text=exit_text(rc))
+        if rc == 23:
+            return "warning", msg + _(" - controlla nel log i file non letti")
+        return "failed", msg
+
+    def _handle_line(self, line: str) -> str | None:
+        """Interpreta una riga di output: None se era avanzamento, altrimenti il testo da mostrare/loggare."""
+        prog = parse_progress(line)
+        if prog:
+            prog.current_file = self.progress.current_file
+            self.progress = prog
+            return None
+        if not line.startswith(" ") and not line.endswith("/"):
+            self.progress.current_file = line
+        return line
+
+    def _on_stop(self) -> None:
+        """Azioni extra alla pausa/annullamento (es. fermare un processo sul server)."""
+
+    def _paused_message(self) -> str:
+        return _("In pausa: riprendendo, rsync continua dai file parziali.")
+
+    # -- controllo ---------------------------------------------------------- #
     def stop(self, pause: bool = False) -> None:
         self._pause = pause
         self._stop.set()
         proc = self._proc
         if proc is not None:
             threading.Thread(target=_terminate, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._on_stop, daemon=True).start()
 
     def reset_for_resume(self) -> None:
         self._stop.clear()
@@ -1168,12 +1347,13 @@ class TransferJob:
         self.result = None
         self.verified = False
 
-    def _run_once(self, argv: list[str], ctx: SshContext,
-                  on_progress: Callable[[TransferJob], None], on_line: Callable[[TransferJob, str], None]) -> int:
+    # -- esecuzione ---------------------------------------------------------- #
+    def _run_once(self, argv: list[str], env: dict[str, str], on_progress: Callable[[TransferJob], None],
+                  on_line: Callable[[TransferJob, str], None], log_fh) -> int:
         try:
             self._proc = subprocess.Popen(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                env=ctx.env(), bufsize=0, creationflags=_popen_flags(),
+                env=env, bufsize=0, creationflags=_popen_flags(),
             )
         except (FileNotFoundError, PermissionError):
             raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
@@ -1182,6 +1362,22 @@ class TransferJob:
         buf = b""
         last_emit = 0.0
         fd = proc.stdout.fileno()
+
+        def handle(line: str) -> None:
+            nonlocal last_emit
+            text = self._handle_line(line)
+            if text is None:
+                now = time.monotonic()
+                if now - last_emit > 0.25:
+                    last_emit = now
+                    on_progress(self)
+                return
+            if not text:
+                return
+            if log_fh is not None:
+                log_fh.write(text + "\n")
+            on_line(self, text)
+
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -1191,22 +1387,10 @@ class TransferJob:
             buf = parts.pop()
             for raw in parts:
                 line = _decode(raw).rstrip()
-                if not line:
-                    continue
-                prog = parse_progress(line)
-                if prog:
-                    prog.current_file = self.progress.current_file
-                    self.progress = prog
-                    now = time.monotonic()
-                    if now - last_emit > 0.25:
-                        last_emit = now
-                        on_progress(self)
-                else:
-                    if not line.startswith(" ") and not line.endswith("/"):
-                        self.progress.current_file = line
-                    on_line(self, line)
+                if line:
+                    handle(line)
         if buf.strip():
-            on_line(self, _decode(buf).rstrip())
+            handle(_decode(buf).rstrip())
         rc = proc.wait()
         self._proc = None
         on_progress(self)
@@ -1217,56 +1401,56 @@ class TransferJob:
             on_line: Callable[[TransferJob, str], None] = lambda j, s: None,
             on_status: Callable[[TransferJob], None] = lambda j: None) -> JobResult:
         t0 = time.monotonic()
-        try:
-            os.makedirs(self.dest_dir, exist_ok=True)
-        except OSError as exc:
-            self.status = "failed"
-            self.result = JobResult("failed", -1, _("Impossibile creare {path}: {err}",
-                                                    path=self.dest_dir, err=exc), 0, 0.0)
-            on_status(self)
-            return self.result
         stamp = time.strftime("%Y%m%d-%H%M%S")
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", self.label)[:60] or "job"
         log_file = str(log_dir() / f"{stamp}-{self.id:03d}-{safe}.log")
-        argv = self.build_argv(ctx, opts, log_file=log_file)
-        on_line(self, "$ " + " ".join(shlex.quote(a) for a in argv))
+        log_fh = open(log_file, "a", encoding="utf-8") if self.writes_own_log else None
         attempts = 0
         retried_once = False
         wait = opts.retry_wait
-        while True:
-            attempts += 1
-            self.status = "running"
-            on_status(self)
-            rc = self._run_once(argv, ctx, on_progress, on_line)
-            if self._stop.is_set():
-                self.status = "paused" if self._pause else "cancelled"
-                msg = (_("In pausa: riprendendo, rsync continua dai file parziali.") if self._pause
-                       else _("Annullato."))
-                self.result = JobResult(self.status, rc, msg, attempts, time.monotonic() - t0, log_file)
+        rc = -1
+        try:
+            while True:
+                attempts += 1
+                try:
+                    argv, env = self._prepare(ctx, opts, log_file, attempts)
+                except (OSError, RsyncDlError) as exc:
+                    status, msg = "failed", str(exc)
+                    break
+                if attempts == 1:
+                    for note in self.notes:
+                        on_line(self, "i " + note)
+                    on_line(self, "$ " + " ".join(shlex.quote(a) for a in argv))
+                self.status = "running"
                 on_status(self)
-                return self.result
-            if rc == 0:
-                status = "done"
-                msg = _("Completato") + (_(" (prova, nessun file scritto)") if opts.dry_run else "")
-                break
-            if rc in WARNING_EXIT:
-                status, msg = "warning", _("Completato con avvisi: ") + exit_text(rc)
-                break
-            retry = rc in RETRYABLE_EXIT or (rc in RETRY_ONCE_EXIT and not retried_once)
-            if rc in RETRY_ONCE_EXIT:
-                retried_once = True
-            if not retry or attempts > opts.retries:
-                status = "warning" if rc == 23 else "failed"
-                msg = _("Errore rsync {rc}: {text}", rc=rc, text=exit_text(rc))
-                if rc == 23:
-                    msg += _(" - controlla nel log i file non letti")
-                break
-            self.status = "retrying"
-            on_status(self)
-            on_line(self, "!! " + _("rsync uscito con {rc} ({text}). Nuovo tentativo {n}/{tot} tra {secs} s...",
-                                    rc=rc, text=exit_text(rc), n=attempts, tot=opts.retries, secs=wait))
-            self._stop.wait(wait)  # un'eventuale pausa/annullamento si gestisce al giro successivo
-            wait = min(wait * 2, 300)
+                rc = self._run_once(argv, env, on_progress, on_line, log_fh)
+                if self._stop.is_set():
+                    self.status = "paused" if self._pause else "cancelled"
+                    msg = self._paused_message() if self._pause else _("Annullato.")
+                    self.result = JobResult(self.status, rc, msg, attempts, time.monotonic() - t0, log_file)
+                    on_status(self)
+                    return self.result
+                status, msg = self._exit_policy(rc, retried_once)
+                if rc in RETRY_ONCE_EXIT:
+                    retried_once = True
+                if status == "done":
+                    msg = _("Completato") + (_(" (prova, nessun file scritto)") if opts.dry_run else "")
+                    break
+                if status != "retry":
+                    break
+                if attempts > opts.retries:
+                    status = "failed"
+                    msg = _("Errore {rc}: {text}", rc=rc, text=msg)
+                    break
+                self.status = "retrying"
+                on_status(self)
+                on_line(self, "!! " + _("Uscito con {rc} ({text}). Nuovo tentativo {n}/{tot} tra {secs} s...",
+                                        rc=rc, text=msg, n=attempts, tot=opts.retries, secs=wait))
+                self._stop.wait(wait)  # un'eventuale pausa/annullamento si gestisce al giro successivo
+                wait = min(wait * 2, 300)
+        finally:
+            if log_fh is not None:
+                log_fh.close()
         self.status = status
         self.result = JobResult(status, rc, msg, attempts, time.monotonic() - t0, log_file)
         on_status(self)
@@ -1277,41 +1461,51 @@ class TransferJob:
         """Passaggio a checksum in sola lettura: restituisce (numero differenze, prime righe)."""
         argv = self.build_argv(ctx, opts, verify=True)
         cp = ctx.run(argv, timeout=None)
-        if cp.returncode not in (0, 24):
-            raise RsyncDlError(_("Verifica fallita: ") + explain_ssh_error(_decode(cp.stderr), cp.returncode))
+        return self._count_rsync_diffs(cp.returncode, _decode(cp.stdout), _decode(cp.stderr), on_line)
+
+    def _count_rsync_diffs(self, rc: int, out: str, err: str,
+                           on_line: Callable[[TransferJob, str], None]) -> tuple[int, list[str]]:
+        if rc not in (0, 24):
+            raise RsyncDlError(_("Verifica fallita: ") + explain_ssh_error(err, rc))
         # ">f" = file da trasferire (diverso o mancante); "cL" = link mancante
-        diffs = [line for line in _decode(cp.stdout).splitlines() if line.startswith((">f", "cL"))]
+        diffs = [line for line in out.splitlines() if line.startswith((">f", "cL"))]
         for d in diffs[:50]:
             on_line(self, "≠ " + d)
         self.verified = True
         return len(diffs), diffs[:50]
 
 
+JobFactory = Callable[..., TransferJob]
+
+
 def split_job(ctx: SshContext, source: str, dest_dir: str, scan: ScanResult | None = None,
-              opts: TransferOptions | None = None) -> list[TransferJob]:
+              opts: TransferOptions | None = None, factory: JobFactory | None = None,
+              remote_dest: bool = False) -> list[TransferJob]:
     """Divide una cartella in un lavoro per sottocartella + uno per i file sciolti.
 
     I lavori sono ordinati dal più grande al più piccolo, così i rsync paralleli finiscono
     insieme. La destinazione è la stessa che avrebbe il download della cartella intera.
+    ``factory`` crea il lavoro giusto per la destinazione (predefinito: cartella locale).
     """
+    make = factory or TransferJob
     source = norm_remote_dir(source).rstrip("/") or "/"
     entries = list_dir(ctx, source)
     if opts is not None:
         # i figli esclusi dal preset (es. alice/cache) non diventano lavori a sé
         entries = [e for e in entries if not nc_is_excluded(e.path, ctx.profile.nc_datadir, opts)]
     base = posixpath.basename(source) or "root"
-    target = os.path.join(dest_dir, base)
+    target = posixpath.join(dest_dir, base) if remote_dest else os.path.join(dest_dir, base)
     sizes = scan.per_child if scan else {}
     jobs: list[TransferJob] = [
-        TransferJob([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name))
+        make([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name))
         for e in entries if e.is_dir
     ]
     if any(not e.is_dir for e in entries):
         loose = sum(sizes.get(e.name, e.size) for e in entries if not e.is_dir)
-        jobs.append(TransferJob([source], target, label=_("{base}/ (file sciolti)", base=base), contents=True,
-                                extra_filters=["--exclude=/*/"], size_hint=loose))
+        jobs.append(make([source], target, label=_("{base}/ (file sciolti)", base=base), contents=True,
+                         extra_filters=["--exclude=/*/"], size_hint=loose))
     if not jobs:
-        jobs.append(TransferJob([source], dest_dir, label=base))
+        jobs.append(make([source], dest_dir, label=base))
     jobs.sort(key=lambda j: -(j.size_hint or 0))
     return jobs
 
@@ -1335,7 +1529,8 @@ def check_free_space(dest_dir: str, needed: int) -> str | None:
 # --------------------------------------------------------------------------- #
 # Configurazione persistente                                                    #
 # --------------------------------------------------------------------------- #
-_CFG_STR_KEYS = ("theme", "language", "last_profile", "last_local_dir", "backend_kind", "custom_rsync", "custom_ssh")
+_CFG_STR_KEYS = ("theme", "language", "last_profile", "last_local_dir", "backend_kind", "custom_rsync", "custom_ssh",
+                 "last_destination", "rclone_path")
 _CFG_BOOL_KEYS = ("animations", "auto_start", "nc_maintenance_during_queue")
 
 
@@ -1353,6 +1548,9 @@ class AppConfig:
     animations: bool = True
     auto_start: bool = True         # avvia la coda appena si aggiunge un download
     nc_maintenance_during_queue: bool = False
+    destinations: list[dict] = field(default_factory=list)  # destinazioni salvate (senza segreti)
+    last_destination: str = ""
+    rclone_path: str = ""           # vuoto = cerca rclone nel PATH
 
     @staticmethod
     def path() -> Path:
@@ -1381,6 +1579,7 @@ class AppConfig:
         for k in _CFG_BOOL_KEYS:
             if k in data:
                 setattr(cfg, k, bool(data[k]))
+        cfg.destinations = [d for d in data.get("destinations", []) if isinstance(d, dict)]
         return cfg
 
     def save(self) -> None:
@@ -1388,6 +1587,7 @@ class AppConfig:
                       "profiles": [p.to_dict() for p in self.profiles], "options": self.options.to_dict()}
         for k in (*_CFG_STR_KEYS, *_CFG_BOOL_KEYS):
             data[k] = getattr(self, k)
+        data["destinations"] = self.destinations
         atomic_write_text(self.path(), json.dumps(data, indent=2, ensure_ascii=False))
 
     def find_profile(self, name: str) -> Profile | None:

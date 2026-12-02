@@ -8,6 +8,8 @@ EN: dict[str, str] = {
         'connection',
     'trasferimento':
         'transfer',
+    'destinazione remota':
+        'remote destination',
     'Destinazione remota non valida: {target} (formato: utente@host:/percorso)':
         'Invalid remote target: {target} (format: user@host:/path)',
     'usa un profilo salvato dalla GUI (Gestione siti)':
@@ -62,8 +64,8 @@ EN: dict[str, str] = {
         'user@host[:datadir]',
     'scarica una cartella o un file':
         'download a folder or a file',
-    'cartella locale di destinazione':
-        'local destination folder',
+    'destinazione: cartella locale oppure utente@server:/dir, smb://, nfs://, sftp://, ftp:// ftpes:// ftps://, webdavs://, s3://bucket/dir, rclone:remote:dir':
+        'destination: local folder or user@server:/dir, smb://, nfs://, sftp://, ftp:// ftpes:// ftps://, webdavs://, s3://bucket/dir, rclone:remote:dir',
     'rsync in parallelo (con --split)':
         'rsync processes in parallel (with --split)',
     'divide la cartella in sottocartelle parallele':
@@ -92,6 +94,26 @@ EN: dict[str, str] = {
         'no --no-inc-recursive (%% less accurate)',
     'non chiedere conferme':
         'do not ask for confirmation',
+    "variabile d'ambiente con la password della destinazione":
+        'environment variable holding the destination password',
+    'chiave privata per la destinazione (ssh, sftp)':
+        'private key for the destination (ssh, sftp)',
+    'server SSH: copia diretta tra i server o ponte tramite questo computer':
+        'SSH server: direct server-to-server copy or bridge through this computer',
+    'nome della VM come la raggiunge la destinazione (modalità diretta)':
+        'name of the VM as the destination reaches it (direct mode)',
+    'chiave privata SULLA destinazione per entrare nella VM':
+        'private key ON the destination to log into the VM',
+    'comando ssh sulla destinazione (predefinito: ssh)':
+        'ssh command on the destination (default: ssh)',
+    'comando rsync sulla destinazione (predefinito: rsync)':
+        'rsync command on the destination (default: rsync)',
+    'provider S3 (Other, AWS, Cloudflare, Wasabi, Minio...); chiavi da AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY':
+        'S3 provider (Other, AWS, Cloudflare, Wasabi, Minio...); keys from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY',
+    'accetta certificati non verificati (FTPS)':
+        'accept unverified certificates (FTPS)',
+    'percorso di rclone (predefinito: dal PATH)':
+        'path of rclone (default: from PATH)',
     'data directory (attiva il preset di esclusioni)':
         'data directory (enables the exclusion preset)',
     'cerca la data directory leggendo config.php':
@@ -204,6 +226,10 @@ EN: dict[str, str] = {
         'No rsync 3.x found. Install it with Homebrew: brew install rsync',
     'I file su storage esterni (SMB, S3...) non sono nella data directory.':
         'Files on external storage (SMB, S3...) are not in the data directory.',
+    'Errore rsync {rc}: {text}':
+        'rsync error {rc}: {text}',
+    'In pausa: riprendendo, rsync continua dai file parziali.':
+        'Paused: when resumed, rsync continues from the partial files.',
     'Spazio libero insufficiente in {path}: servono circa {need}, disponibili {free} (i file già presenti non vengono riscaricati).':
         'Not enough free space in {path}: about {need} needed, {free} available (files already present are not downloaded again).',
     'Trovato openrsync (il rsync di sistema di macOS 15.4+), che non supporta --partial-dir, --info=progress2, --log-file e altre opzioni necessarie. Installa rsync 3.x con Homebrew: brew install rsync':
@@ -238,6 +264,12 @@ EN: dict[str, str] = {
         "WARNING: server-side encryption seems to be enabled. Files in the data directory are encrypted: decrypt them first with 'occ encryption:decrypt-all' (needs free space) or download them with the Nextcloud client.",
     'Imposta il comando occ, es.:\nsudo -n -u www-data php /var/www/nextcloud/occ\n(Docker: docker exec -u www-data nextcloud php occ ; Snap: sudo -n nextcloud.occ)':
         'Set the occ command, e.g.:\nsudo -n -u www-data php /var/www/nextcloud/occ\n(Docker: docker exec -u www-data nextcloud php occ ; Snap: sudo -n nextcloud.occ)',
+    'Destinazione {fs}: date con tolleranza di 1 s, link simbolici saltati, permessi Unix ignorati.':
+        'Destination {fs}: 1 s timestamp tolerance, symbolic links skipped, Unix permissions ignored.',
+    'FAT32: i file da 4 GiB in su non possono essere scritti e vengono saltati.':
+        'FAT32: files of 4 GiB or more cannot be written and are skipped.',
+    'I nomi con caratteri non ammessi da Windows (< > : " \\ | ? *) non potranno essere scritti: rsync li segnala nel log e il trasferimento termina «con avvisi».':
+        'Names with characters Windows does not allow (< > : " \\ | ? *) cannot be written: rsync reports them in the log and the transfer ends «with warnings».',
     'Con il backend WSL le cartelle di rete UNC (\\\\server\\share) non sono raggiungibili direttamente: mappale come lettera di unità (es. Z:) oppure usa il backend cwRsync.':
         'With the WSL backend UNC network folders (\\\\server\\share) are not directly reachable: map them to a drive letter (e.g. Z:) or use the cwRsync backend.',
     'rsync non trovato: {path}':
@@ -272,8 +304,6 @@ EN: dict[str, str] = {
         'occ command failed: ',
     'Nessuna sorgente selezionata.':
         'No source selected.',
-    'Errore rsync {rc}: {text}':
-        'rsync error {rc}: {text}',
     'Nessuna risposta entro {secs} s: {host}':
         'No answer within {secs} s: {host}',
     'Dettagli:':
@@ -282,18 +312,12 @@ EN: dict[str, str] = {
         'Data directory read from {path}',
     'config.php trovato in {cfg} senza datadirectory: uso {data}':
         'config.php found in {cfg} without datadirectory: using {data}',
-    'Impossibile creare {path}: {err}':
-        'Cannot create {path}: {err}',
-    'In pausa: riprendendo, rsync continua dai file parziali.':
-        'Paused: when resumed, rsync continues from the partial files.',
-    'Annullato.':
-        'Cancelled.',
-    'Completato':
-        'Completed',
+    'Completato con avvisi: ':
+        'Completed with warnings: ',
     ' - controlla nel log i file non letti':
         ' - check the log for the files that could not be read',
-    'rsync uscito con {rc} ({text}). Nuovo tentativo {n}/{tot} tra {secs} s...':
-        'rsync exited with {rc} ({text}). Retry {n}/{tot} in {secs} s...',
+    'Errore {rc}: {text}':
+        'Error {rc}: {text}',
     'Verifica fallita: ':
         'Verification failed: ',
     '{base}/ (file sciolti)':
@@ -302,12 +326,126 @@ EN: dict[str, str] = {
         "SSH works but 'sudo rsync' does not start without a password.",
     'Data directory {path} non leggibile: {err}':
         'Data directory {path} not readable: {err}',
+    'Annullato.':
+        'Cancelled.',
+    'Completato':
+        'Completed',
+    'Uscito con {rc} ({text}). Nuovo tentativo {n}/{tot} tra {secs} s...':
+        'Exited with {rc} ({text}). Retry {n}/{tot} in {secs} s...',
     ' (prova, nessun file scritto)':
         ' (dry run, no file written)',
-    'Completato con avvisi: ':
-        'Completed with warnings: ',
     "Permesso negato su {path}. I dati di Nextcloud appartengono di solito a www-data: attiva 'Usa sudo' nel profilo.":
         "Permission denied on {path}. Nextcloud data usually belongs to www-data: enable 'Use sudo' in the profile.",
+    'Cartella locale':
+        'Local folder',
+    'Server SSH (rsync)':
+        'SSH server (rsync)',
+    'Share SMB / Windows':
+        'SMB / Windows share',
+    'Export NFS':
+        'NFS export',
+    'Server SFTP':
+        'SFTP server',
+    'Server FTP / FTPS':
+        'FTP / FTPS server',
+    'WebDAV (Nextcloud, ownCloud…)':
+        'WebDAV (Nextcloud, ownCloud…)',
+    'Object storage S3':
+        'S3 object storage',
+    'Remote rclone configurato':
+        'Configured rclone remote',
+    'Per questa destinazione serve rclone (https://rclone.org). Installalo, ad esempio:\n Linux: dal gestore pacchetti (apt/dnf/pacman install rclone)\n macOS: brew install rclone\n Windows: winget install Rclone.Rclone  (oppure scoop/choco install rclone)':
+        'This destination needs rclone (https://rclone.org). Install it, for example:\n Linux: from the package manager (apt/dnf/pacman install rclone)\n macOS: brew install rclone\n Windows: winget install Rclone.Rclone  (or scoop/choco install rclone)',
+    'errore non classificato (rete o autenticazione?)':
+        'uncategorised error (network or authentication?)',
+    'cartella non trovata':
+        'directory not found',
+    'file non trovato':
+        'file not found',
+    'errore temporaneo (altri tentativi possono risolverlo)':
+        'temporary error (more retries may fix it)',
+    'errori minori su alcuni file':
+        'minor errors on some files',
+    'errore fatale (es. account sospeso o permessi)':
+        'fatal error (e.g. account suspended or permissions)',
+    'superato il limite di trasferimento':
+        'transfer limit exceeded',
+    'nessun file da trasferire':
+        'no files to transfer',
+    'superato il limite di durata':
+        'duration limit exceeded',
+    'superato il limite di errori':
+        'error limit exceeded',
+    'Protocollo di destinazione non supportato: {scheme}':
+        'Unsupported destination protocol: {scheme}',
+    'In pausa: riprendendo, i file già completi vengono saltati.':
+        'Paused: when resumed, files already complete are skipped.',
+    'Destinazione vuota.':
+        'Empty destination.',
+    'rclone obscure non riuscito: {err}':
+        'rclone obscure failed: {err}',
+    'Errore rclone {rc}: {text}':
+        'rclone error {rc}: {text}',
+    'sftp-server non trovato sulla VM: per questa destinazione rclone legge la VM via SFTP. Installa il server OpenSSH completo (es. openssh-sftp-server).':
+        'sftp-server not found on the VM: for this destination rclone reads the VM over SFTP. Install the full OpenSSH server (e.g. openssh-sftp-server).',
+    'Copia server → server ({mode}): i dati non passano dal disco di questo computer.':
+        "Server → server copy ({mode}): the data does not touch this computer's disk.",
+    'Le opzioni ssh aggiuntive del profilo (es. ProxyJump) non valgono per rclone.':
+        "The profile's extra ssh options (e.g. ProxyJump) do not apply to rclone.",
+    'Cartella scrivibile: {path} (filesystem {fs}, liberi {free})':
+        'Writable folder: {path} (file system {fs}, {free} free)',
+    'Tipo di destinazione sconosciuto: {kind}':
+        'Unknown destination type: {kind}',
+    'Destinazione: inserisci un host valido.':
+        'Destination: enter a valid host.',
+    'Destinazione: nome utente non valido.':
+        'Destination: invalid user name.',
+    'Destinazione: scegli una cartella.':
+        'Destination: choose a folder.',
+    'Destinazione: il percorso remoto deve essere assoluto (iniziare con /).':
+        'Destination: the remote path must be absolute (start with /).',
+    'Destinazione SMB: indica almeno il nome della share (es. dati/backup).':
+        'SMB destination: enter at least the share name (e.g. data/backup).',
+    "Destinazione WebDAV: l'URL deve iniziare con https:// (o http://).":
+        'WebDAV destination: the URL must start with https:// (or http://).',
+    'Destinazione S3: indica almeno il bucket.':
+        'S3 destination: enter at least the bucket.',
+    'Destinazione rclone: indica il nome del remote, es. backup:':
+        'rclone destination: enter the remote name, e.g. backup:',
+    'Trasporto rclone: i file già completi vengono saltati; un file interrotto riparte da capo.':
+        'rclone transport: files already complete are skipped; an interrupted file starts over.',
+    "L'export NFS {host}:{path} non risulta montato su questo computer. Montarlo richiede i permessi di amministratore, es.:\nsudo mount -t nfs {host}:{path} /mnt/backup\npoi scegli /mnt/backup come cartella locale.":
+        'The NFS export {host}:{path} does not seem to be mounted on this computer. Mounting it needs administrator rights, e.g.:\nsudo mount -t nfs {host}:{path} /mnt/backup\nthen choose /mnt/backup as the local folder.',
+    'In alternativa monta la share e scegli la cartella montata come destinazione locale.':
+        'Alternatively mount the share and choose the mounted folder as a local destination.',
+    'La cartella non è scrivibile: {path}':
+        'The folder is not writable: {path}',
+    'Destinazione raggiungibile, rsync presente, liberi {free}':
+        'Destination reachable, rsync present, {free} free',
+    'Modalità: {mode}':
+        'Mode: {mode}',
+    'Destinazione raggiungibile via rclone {ver}':
+        'Destination reachable via rclone {ver}',
+    'Nessun hash in comune tra sorgente e destinazione: confronto per dimensione. Per confrontare il contenuto attiva «Decidi cosa copiare con checksum».':
+        'No common hash between source and destination: comparing by size. To compare contents enable «Decide what to copy by checksum».',
+    'Scrivo direttamente sulla share montata: {path}':
+        'Writing directly to the mounted share: {path}',
+    'Attenzione: nessun agente SSH attivo. Carica la chiave con «ssh-add» oppure indica una chiave sulla destinazione, altrimenti la destinazione non potrà autenticarsi sulla VM.':
+        'Warning: no SSH agent running. Load the key with «ssh-add» or set a key on the destination, otherwise the destination cannot authenticate to the VM.',
+    'Lettura dalla VM con sudo tramite: {cmd}':
+        'Reading the VM with sudo through: {cmd}',
+    'diretta':
+        'direct',
+    'ponte tramite tunnel SSH':
+        'bridge through an SSH tunnel',
+    'Destinazione SSH non utilizzabile: ':
+        'SSH destination not usable: ',
+    'Destinazione non raggiungibile: ':
+        'Destination not reachable: ',
+    'diretta (la destinazione raggiunge la VM)':
+        'direct (the destination reaches the VM)',
+    'ponte tramite tunnel SSH (la destinazione non raggiunge la VM)':
+        'bridge through an SSH tunnel (the destination cannot reach the VM)',
     'In coda':
         'Queued',
     'In corso':
@@ -382,6 +520,120 @@ EN: dict[str, str] = {
         'Compute size (with active exclusions)',
     'Copia percorso':
         'Copy path',
+    'Destinazioni salvate':
+        'Saved destinations',
+    'Scegli una destinazione salvata':
+        'Choose a saved destination',
+    'Indirizzo rapido':
+        'Quick address',
+    'Scrivi la destinazione come indirizzo e premi Invio: compila i campi da solo. Esempi: utente@server:/srv/backup, smb://nas/share/cartella, sftp://, ftpes://, webdavs://, s3://, rclone:remote:percorso':
+        'Type the destination as an address and press Enter: the fields fill in by themselves. Examples: user@server:/srv/backup, smb://nas/share/folder, sftp://, ftpes://, webdavs://, s3://, rclone:remote:path',
+    '&Server':
+        '&Server',
+    'Nome o indirizzo IP del server di destinazione':
+        'Name or IP address of the destination server',
+    'predefinita':
+        'default',
+    'P&orta':
+        'P&ort',
+    'Porta del servizio; «predefinita» usa quella standard':
+        'Service port; «default» uses the standard one',
+    '&URL WebDAV':
+        'WebDAV &URL',
+    'Indirizzo del server WebDAV, es. https://cloud.example.com':
+        'Address of the WebDAV server, e.g. https://cloud.example.com',
+    '&Tipo di server':
+        'Server &type',
+    'Tipo di server WebDAV: con nextcloud/owncloud si conservano date e checksum':
+        'WebDAV server type: with nextcloud/owncloud dates and checksums are preserved',
+    'U&tente':
+        'U&ser',
+    'Utente sul server di destinazione':
+        'User on the destination server',
+    'Pass&word':
+        'Pass&word',
+    'Password: resta solo in memoria, non viene mai salvata':
+        'Password: kept in memory only, never saved',
+    'chiave privata (opzionale)':
+        'private key (optional)',
+    'C&hiave':
+        '&Key',
+    'Chiave privata':
+        'Private key',
+    'Chiave privata per entrare nella destinazione':
+        'Private key to log into the destination',
+    '&Dominio':
+        '&Domain',
+    'Dominio Windows/Active Directory (opzionale)':
+        'Windows/Active Directory domain (optional)',
+    'Ci&fratura':
+        'En&cryption',
+    'Cifratura della connessione FTP':
+        'FTP connection encryption',
+    'Accetta certificati non verificati (self-signed)':
+        'Accept unverified certificates (self-signed)',
+    'Solo per server interni con certificato autofirmato':
+        'Only for internal servers with a self-signed certificate',
+    '&Provider S3':
+        'S3 &provider',
+    'Fornitore S3 (Other per MinIO, Ceph, Garage e altri compatibili)':
+        'S3 provider (Other for MinIO, Ceph, Garage and other compatible ones)',
+    '&Endpoint':
+        '&Endpoint',
+    'Endpoint S3, es. https://s3.example.com (vuoto per AWS)':
+        'S3 endpoint, e.g. https://s3.example.com (empty for AWS)',
+    'Re&gione':
+        'Re&gion',
+    'Regione S3, es. eu-south-1 (opzionale)':
+        'S3 region, e.g. eu-south-1 (optional)',
+    'Access &key':
+        'Access &key',
+    "Access key ID; vuoto = credenziali dall'ambiente (AWS_*)":
+        'Access key ID; empty = credentials from the environment (AWS_*)',
+    'Secret ke&y':
+        'Secret ke&y',
+    'Secret access key: resta solo in memoria':
+        'Secret access key: kept in memory only',
+    '&Remote rclone':
+        'rclone &remote',
+    'Nome di un remote configurato con «rclone config», es. backup:':
+        'Name of a remote configured with «rclone config», e.g. backup:',
+    '&Percorso':
+        'Pat&h',
+    'Cartella sulla destinazione. SMB: share/cartella; S3: bucket/cartella; SSH/NFS: percorso assoluto':
+        'Folder on the destination. SMB: share/folder; S3: bucket/folder; SSH/NFS: absolute path',
+    '&Modalità':
+        '&Mode',
+    'Come la destinazione raggiunge la VM. In entrambi i casi i dati non vengono scritti sul disco di questo computer':
+        "How the destination reaches the VM. In both cases the data is not written to this computer's disk",
+    'VM vista dalla destinazione':
+        'VM as seen by the destination',
+    'Nome o IP della VM come lo raggiunge la destinazione (vuoto = lo stesso usato da qui)':
+        'Name or IP of the VM as the destination reaches it (empty = the same one used from here)',
+    'Chiave sulla destinazione':
+        'Key on the destination',
+    'Percorso di una chiave privata SULLA destinazione per entrare nella VM. Vuoto = si inoltra il tuo agente SSH (ssh-add)':
+        'Path of a private key ON the destination to log into the VM. Empty = your SSH agent is forwarded (ssh-add)',
+    'rsync sulla destinazione':
+        'rsync on the destination',
+    'Comando rsync sul server di destinazione':
+        'rsync command on the destination server',
+    'Trascina qui gli elementi dal pannello remoto, oppure premi Ctrl+D.':
+        'Drop items from the remote pane here, or press Ctrl+D.',
+    'Chiave privata SSH':
+        'SSH private key',
+    '(nuova destinazione)':
+        '(new destination)',
+    'Salva destinazione':
+        'Save destination',
+    'Nome:':
+        'Name:',
+    'Destinazione «{name}» salvata (senza password).':
+        'Destination «{name}» saved (without password).',
+    'Tipo di destinazione':
+        'Destination type',
+    'Dove finiscono i file: questo computer, una share di rete o un altro server. I dati vanno direttamente a destinazione, senza essere salvati qui e poi ricopiati.':
+        'Where the files go: this computer, a network share or another server. Data goes straight to the destination, without being saved here and copied again.',
     'Cartella locale superiore':
         'Parent local folder',
     'Cartella locale di destinazione':
@@ -400,8 +652,6 @@ EN: dict[str, str] = {
         'Destination folder',
     'Nuova cartella':
         'New folder',
-    'Nome:':
-        'Name:',
     '{pct} per cento':
         '{pct} percent',
     'Leggi i file con &sudo (necessario per i dati di Nextcloud di www-data)':
@@ -428,8 +678,6 @@ EN: dict[str, str] = {
         'SSH user. Empty = the one from ~/.ssh/config or the local user',
     '&Chiave privata':
         'Private &key',
-    'Chiave privata':
-        'Private key',
     'Chiave privata (es. ~/.ssh/id_ed25519). Vuoto = chiavi predefinite o ssh-agent':
         'Private key (e.g. ~/.ssh/id_ed25519). Empty = default keys or ssh-agent',
     'Comando s&udo':
@@ -456,8 +704,8 @@ EN: dict[str, str] = {
         'o&cc command',
     'Comando occ, es. sudo -n -u www-data php /var/www/nextcloud/occ':
         'occ command, e.g. sudo -n -u www-data php /var/www/nextcloud/occ',
-    'Chiave privata SSH':
-        'SSH private key',
+    'Con questo rsync (Windows) si usano solo chiavi SSH: password non supportata.':
+        'With this rsync (Windows) only SSH keys work: passwords are not supported.',
     'Gestione siti':
         'Site manager',
     'Siti salvati':
@@ -508,10 +756,6 @@ EN: dict[str, str] = {
         'Program messages and rsync summaries',
     'Stato della connessione':
         'Connection status',
-    'Coda: {pct}%':
-        'Queue: {pct}%',
-    '1 elemento aggiunto alla coda':
-        '1 item added to the queue',
     'Avanzamento complessivo della coda':
         'Overall queue progress',
     '{app} {ver} avviato. Log dei trasferimenti in {path}':
@@ -548,8 +792,6 @@ EN: dict[str, str] = {
         'host or IP',
     'utente':
         'user',
-    'chiave privata (opzionale)':
-        'private key (optional)',
     'password (opzionale)':
         'password (optional)',
     'Usa s&udo':
@@ -688,12 +930,16 @@ EN: dict[str, str] = {
         'The language will change at the next start. Restart now?',
     '(connessione rapida)':
         '(quick connect)',
+    'Coda: {pct}%':
+        'Queue: {pct}%',
     'Connessione…':
         'Connecting…',
     'Disconnesso.':
         'Disconnected.',
-    '{n} elementi aggiunti alla coda':
-        '{n} items added to the queue',
+    'Preparo la destinazione {dest}…':
+        'Preparing the destination {dest}…',
+    'Prova in corso…':
+        'Testing…',
     'Calcolo della dimensione in corso…':
         'Computing the size…',
     'ATTENZIONE':
@@ -712,8 +958,38 @@ EN: dict[str, str] = {
         'folder',
     'Scarica nella cartella locale aperta':
         'Download into the open local folder',
-    'Locale (questo computer)':
-        'Local (this computer)',
+    'Salva':
+        'Save',
+    'Salva questa destinazione (le password non vengono salvate)':
+        'Save this destination (passwords are not saved)',
+    'Elimina':
+        'Delete',
+    'Elimina la destinazione salvata scelta':
+        'Delete the chosen saved destination',
+    'Compila':
+        'Fill in',
+    "Compila i campi dall'indirizzo":
+        'Fill in the fields from the address',
+    'Sfoglia…':
+        'Browse…',
+    'Scegli il file della chiave privata':
+        'Choose the private key file',
+    'FTPS esplicito (consigliato)':
+        'Explicit FTPS (recommended)',
+    'FTPS implicito':
+        'Implicit FTPS',
+    'Nessuna cifratura (sconsigliato)':
+        'No encryption (not recommended)',
+    'Automatica: diretta se possibile, altrimenti ponte':
+        'Automatic: direct if possible, otherwise bridge',
+    'Diretta: la destinazione si collega alla VM':
+        'Direct: the destination connects to the VM',
+    'Ponte: tunnel SSH attraverso questo computer':
+        'Bridge: SSH tunnel through this computer',
+    'Prova destinazione':
+        'Test destination',
+    'Controlla che la destinazione sia raggiungibile e scrivibile, e quale metodo verrà usato':
+        'Check that the destination is reachable and writable, and which method will be used',
     'Home locale':
         'Local home',
     'La tua cartella home':
@@ -728,8 +1004,6 @@ EN: dict[str, str] = {
         'Open in file manager',
     'Apri la cartella nel file manager del sistema':
         'Open the folder in the system file manager',
-    'Cartella locale':
-        'Local folder',
     'La cartella non esiste: {path}':
         'The folder does not exist: {path}',
     'Sorgente: {src}':
@@ -744,10 +1018,6 @@ EN: dict[str, str] = {
         '[{label}] {msg} - attempts {n}, duration {dur}. rsync log: {path}',
     '[{label}] ERRORE: {msg}':
         '[{label}] ERROR: {msg}',
-    'Sfoglia…':
-        'Browse…',
-    'Scegli il file della chiave privata':
-        'Choose the private key file',
     'Nuovo':
         'New',
     'Crea un nuovo sito':
@@ -756,16 +1026,12 @@ EN: dict[str, str] = {
         'Duplicate',
     'Copia il sito selezionato':
         'Copy the selected site',
-    'Elimina':
-        'Delete',
     'Elimina il sito selezionato':
         'Delete the selected site',
     'Chiudi':
         'Close',
     'Chiudi senza connettersi':
         'Close without connecting',
-    'Salva':
-        'Save',
     'Salva i siti':
         'Save the sites',
     'Salva e connetti':
@@ -794,20 +1060,12 @@ EN: dict[str, str] = {
         'Saved sites (Site manager, Ctrl+S)',
     'Nome o indirizzo IP della VM':
         'Name or IP address of the VM',
-    'U&tente':
-        'U&ser',
     'Utente SSH':
         'SSH user',
-    'P&orta':
-        'P&ort',
     'Porta SSH':
         'SSH port',
-    'C&hiave':
-        '&Key',
     'Chiave privata SSH. Vuoto = chiavi predefinite o ssh-agent':
         'SSH private key. Empty = default keys or ssh-agent',
-    'Pass&word':
-        'Pass&word',
     'Password SSH: resta solo in memoria, non viene mai salvata. Meglio le chiavi.':
         'SSH password: kept in memory only, never saved. Keys are better.',
     'Avvia coda':
@@ -872,6 +1130,14 @@ EN: dict[str, str] = {
         'Download',
     'Seleziona prima file o cartelle nel pannello remoto.':
         'Select files or folders in the remote pane first.',
+    '1 elemento aggiunto alla coda':
+        '1 item added to the queue',
+    '{n} elementi aggiunti alla coda':
+        '{n} items added to the queue',
+    'Collegati prima alla VM: la prova controlla anche il percorso tra la VM e la destinazione.':
+        'Connect to the VM first: the test also checks the path between the VM and the destination.',
+    'Destinazione pronta ✔':
+        'Destination ready ✔',
     'In coda: {src} -> {dst}':
         'Queued: {src} -> {dst}',
     '{path}: {size} in {files} file':
@@ -902,12 +1168,12 @@ EN: dict[str, str] = {
         'link',
     'file':
         'file',
+    'Indirizzo non valido':
+        'Invalid address',
     'Esito: {msg} (tentativi: {n})':
         'Result: {msg} (attempts: {n})',
     'Manutenzione automatica richiesta ma il comando occ è vuoto: proseguo senza.':
         'Automatic maintenance requested but the occ command is empty: continuing without it.',
-    'Con questo rsync (Windows) si usano solo chiavi SSH: password non supportata.':
-        'With this rsync (Windows) only SSH keys work: passwords are not supported.',
     'Nuovo sito {n}':
         'New site {n}',
     'Elimina sito':
@@ -926,6 +1192,8 @@ EN: dict[str, str] = {
         'Transfers are running: pause them and disconnect?',
     'Divido {path} in sottocartelle…':
         'Splitting {path} into subfolders…',
+    'Prova destinazione: ':
+        'Destination test: ',
     'Spazio su disco':
         'Disk space',
     'Dimensione: ':
@@ -980,4 +1248,10 @@ EN: dict[str, str] = {
         'Dark',
     'Alto contrasto':
         'High contrast',
+    'vuoto = rclone dal PATH':
+        'empty = rclone from PATH',
+    'r&clone':
+        'r&clone',
+    'Percorso di rclone, usato per FTP, SFTP, WebDAV, S3 e SMB non montate':
+        'Path of rclone, used for FTP, SFTP, WebDAV, S3 and unmounted SMB',
 }

@@ -10,7 +10,8 @@
 #   --dry-run              mostra cosa farebbe senza farlo
 #   -h, --help             questo aiuto
 #
-# Cosa fa:  1) installa rsync, ssh, python3 (+ librerie Qt per la GUI) col gestore pacchetti
+# Cosa fa:  1) installa rsync, ssh, python3, rclone (facoltativo, per destinazioni FTP/WebDAV/S3...)
+#              e le librerie Qt per la GUI col gestore pacchetti
 #              della distro (apt, dnf, yum, zypper, pacman, apk, xbps, brew);
 #           2) crea un ambiente virtuale in ~/.local/share/rsyncdl/venv e ci installa il programma;
 #           3) crea i comandi ~/.local/bin/rsyncdl e ~/.local/bin/rsyncdl-gui e la voce di menu.
@@ -145,25 +146,25 @@ system_packages() {
     apt-get)
       [[ $CLI_ONLY -eq 0 ]] && gui=(libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1
                                    libxcb-shape0 libxcb-xinerama0 libfontconfig1 libdbus-1-3)
-      install_pkgs "$pm" rsync openssh-client python3 python3-venv -- "${gui[@]}" ;;
+      install_pkgs "$pm" rsync openssh-client python3 python3-venv -- rclone "${gui[@]}" ;;
     dnf|yum)
       [[ $CLI_ONLY -eq 0 ]] && gui=(mesa-libEGL libxkbcommon-x11 xcb-util-cursor xcb-util-wm xcb-util-keysyms fontconfig)
-      install_pkgs "$pm" rsync openssh-clients python3 -- python3-pip "${gui[@]}" ;;
+      install_pkgs "$pm" rsync openssh-clients python3 -- python3-pip rclone "${gui[@]}" ;;
     zypper)
       [[ $CLI_ONLY -eq 0 ]] && gui=(libEGL1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 fontconfig)
-      install_pkgs "$pm" rsync openssh-clients python3 -- "${gui[@]}" ;;
+      install_pkgs "$pm" rsync openssh-clients python3 -- rclone "${gui[@]}" ;;
     pacman)
       [[ $CLI_ONLY -eq 0 ]] && gui=(libglvnd libxkbcommon-x11 xcb-util-cursor xcb-util-wm xcb-util-keysyms fontconfig)
-      install_pkgs "$pm" rsync openssh python -- "${gui[@]}" ;;
+      install_pkgs "$pm" rsync openssh python -- rclone "${gui[@]}" ;;
     apk)
       # PySide6 non ha pacchetti pip per musl: su Alpine solo riga di comando
       CLI_ONLY=1
-      install_pkgs "$pm" rsync openssh-client python3 ;;
+      install_pkgs "$pm" rsync openssh-client python3 -- rclone ;;
     xbps-install)
       [[ $CLI_ONLY -eq 0 ]] && gui=(libxkbcommon-x11 xcb-util-cursor xcb-util-wm xcb-util-keysyms fontconfig)
-      install_pkgs "$pm" rsync openssh python3 -- "${gui[@]}" ;;
+      install_pkgs "$pm" rsync openssh python3 -- rclone "${gui[@]}" ;;
     brew)
-      install_pkgs "$pm" rsync python3 ;;
+      install_pkgs "$pm" rsync python3 -- rclone ;;
   esac
 }
 

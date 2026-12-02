@@ -3,7 +3,7 @@
 # con sh -c, esattamente come farebbe sshd con la shell dell'utente.
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o|-p|-i|-c|-l|-F|-J|-O) shift 2 ;;
+    -o|-p|-i|-c|-l|-F|-J|-O|-R|-L|-D|-b|-E|-W) shift 2 ;;
     --) shift; break ;;
     -*) shift ;;
     *) break ;;

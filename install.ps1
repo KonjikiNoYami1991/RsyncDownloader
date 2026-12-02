@@ -97,4 +97,8 @@ if ($LASTEXITCODE -ne 0) {
         Write-Host '  Con Chocolatey (da amministratore): choco install rsync'
     }
 }
+if (-not (Get-Command rclone -ErrorAction SilentlyContinue)) {
+    Write-Warn 'rclone non trovato: serve solo per destinazioni SFTP, FTP, WebDAV, S3 o SMB non montate.'
+    Write-Host '  Installa con: winget install Rclone.Rclone'
+}
 exit 0
