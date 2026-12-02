@@ -1,0 +1,4 @@
+# Strumenti di sviluppo e test (non servono per usare il programma)
+pytest>=8
+ruff>=0.6
+pyftpdlib>=1.5   # server FTP reale per i test di ripresa

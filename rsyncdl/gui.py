@@ -1955,6 +1955,11 @@ class MainWindow(QMainWindow):
               _("--whole-file: non calcola le differenze, conviene in LAN gigabit o più veloce"), col1)
         check(_("Pre-alloca lo spazio dei file"), "preallocate",
               _("--preallocate: meno frammentazione sul disco locale"), col1)
+        check(_("Ripresa dei file grandi anche con rclone"), "resume_large",
+              _("FTP/FTPS, SFTP con shell e WebDAV Nextcloud: un file grande interrotto riparte dal punto "
+                "raggiunto invece che da capo"), col1)
+        spin(_("Soglia dei file grandi"), "resume_threshold_mb", 1, 102400,
+             _("Da questa dimensione un file usa la ripresa; i più piccoli li copia rclone"), col1, " MiB")
         check(_("&Verifica a checksum al termine"), "verify_after",
               _("Dopo la copia rilegge tutto su entrambi i lati e segnala i file diversi (sola lettura)"), col2)
         check(_("Decidi cosa copiare con c&hecksum"), "checksum",

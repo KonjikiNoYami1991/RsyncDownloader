@@ -37,7 +37,7 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 
 - **Doppio pannello**: remoto a sinistra, locale a destra. Si scarica con il trascinamento, con il pulsante «Scarica ▶» o con Ctrl+D.
 - **Solo rsync e SSH**: la navigazione remota usa `rsync --list-only`, quindi sul server servono soltanto `sshd` e `rsync`. Funziona anche quando i file si leggono solo con `sudo`.
-- **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso.
+- **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso, e anche per i file grandi verso FTP/FTPS, SFTP e Nextcloud.
 - **Retry intelligenti**: rete, timeout e SSH caduto si ritentano da soli, con attesa crescente (10 s, 20 s, 40 s… fino a 5 minuti).
 - **Verifica a checksum** al termine. È un secondo passaggio in sola lettura che segnala i file diversi o mancanti.
 - **Trasferimenti paralleli**: una cartella grande si divide in sottocartelle, ognuna con il suo rsync. Così si usano più core per la cifratura SSH e più flussi TCP.
@@ -300,7 +300,23 @@ Come funziona:
 - rclone legge la VM via SFTP con le stesse credenziali del profilo. Con *Usa sudo* avvia `sudo -n sftp-server` sulla VM.
 - Le password passano a rclone tramite variabili d'ambiente, offuscate con `rclone obscure -`: non compaiono mai sulla riga di comando.
 - Per servizi con autenticazione particolare (Google Drive, OneDrive…) configura un remote con `rclone config` e scegli «Remote rclone configurato».
-- Con rclone un file interrotto riparte da capo; i file già completi vengono saltati. La verifica usa `rclone check`: confronta gli hash se sorgente e destinazione ne hanno uno in comune, altrimenti le dimensioni. Con «Decidi cosa copiare con checksum» rilegge il contenuto.
+- La verifica usa `rclone check`: confronta gli hash se sorgente e destinazione ne hanno uno in comune, altrimenti le dimensioni. Con «Decidi cosa copiare con checksum» rilegge il contenuto.
+
+#### Ripresa dei file grandi con rclone
+
+Da solo rclone non riprende i file interrotti: se un trasferimento fallisce cancella il parziale e la volta dopo riparte da zero. Per questo i file grandi (soglia predefinita 64 MiB, modificabile in *Opzioni rsync*) non passano da rclone ma da un motore di ripresa che usa i comandi nativi di ogni protocollo. La VM viene letta dal punto giusto con `rclone cat --offset`, sempre in streaming. I file piccoli restano a rclone, che è più efficiente.
+
+| Destinazione | Ripresa | Come |
+|---|---|---|
+| FTP / FTPS | dal byte esatto | `SIZE` del parziale, poi `APPE` (accoda); alla fine `RNFR/RNTO` e `MFMT` per la data |
+| SFTP con shell (la maggior parte dei server SSH) | dal byte esatto | `cat >> file.rsyncdl-partial` via SSH, poi `mv` e `touch` |
+| WebDAV Nextcloud | dall'ultimo blocco completo | [upload a blocchi v2](https://github.com/nextcloud/documentation/blob/master/developer_manual/client_apis/WebDAV/chunking.rst): i blocchi già inviati restano sul server per 24 ore e il server li assembla |
+| S3, WebDAV generico, SMB non montata, SFTP senza shell | file intero | il protocollo (o rclone) non permette di accodare: il file riparte da capo |
+
+- Il file in corso si chiama `<nome>.rsyncdl-partial` e prende il nome vero solo a copia finita, così nessuno vede file troncati col nome definitivo.
+- Se la sorgente cambia dimensione nel frattempo, il parziale viene scartato.
+- «Prova destinazione» dice se la ripresa è disponibile.
+- Da riga di comando: `--resume-threshold MiB` per cambiare la soglia, `--no-resume-large` per disattivarla.
 
 ### Da riga di comando
 
@@ -424,6 +440,7 @@ Progettata seguendo le WCAG 2.1/2.2 livello AA.
 rsyncdl/
   core.py      motore: backend rsync, SSH, elenco remoto, lavori, Nextcloud, config (solo stdlib)
   dest.py      destinazioni: server SSH (diretto/ponte), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
+  resume.py    ripresa dei file grandi per FTP/FTPS, SFTP con shell, WebDAV Nextcloud
   cli.py       riga di comando
   gui.py       interfaccia PySide6
   theme.py     palette, icone SVG, foglio di stile, contrasti
@@ -436,7 +453,7 @@ python3 -m venv .venv
 ```
 
 ```bash
-.venv/bin/pip install -e ".[gui]" pytest ruff
+.venv/bin/pip install -e ".[gui]" -r requirements-dev.txt
 ```
 
 ```bash

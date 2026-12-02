@@ -232,6 +232,9 @@ def _apply_get_options(args: argparse.Namespace, cfg: AppConfig) -> TransferOpti
     opts.nc_skip_versions = args.skip_versions
     opts.retries = args.retries
     opts.excludes = list(args.exclude or [])
+    opts.resume_large = not args.no_resume_large
+    if args.resume_threshold:
+        opts.resume_threshold_mb = max(1, args.resume_threshold)
     return opts
 
 
@@ -437,6 +440,10 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--append-verify", action="store_true", help=_("ripresa dei file grandi accodando"))
     t.add_argument("--checksum", action="store_true", help=_("confronto a checksum invece che data+dimensione"))
     t.add_argument("--whole-file", action="store_true", help=_("niente delta (LAN veloce)"))
+    t.add_argument("--no-resume-large", action="store_true",
+                   help=_("rclone: niente ripresa dei file grandi (ripartono da capo)"))
+    t.add_argument("--resume-threshold", type=int, metavar="MiB",
+                   help=_("rclone: dimensione da cui un file usa la ripresa (predefinita 64)"))
     t.add_argument("--preserve", action="store_true", help=_("conserva permessi/proprietari (-a)"))
     t.add_argument("--exclude", action="append", help=_("pattern da escludere, ripetibile"))
     t.add_argument("--retries", type=int, default=6)

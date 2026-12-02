@@ -1254,4 +1254,56 @@ EN: dict[str, str] = {
         'r&clone',
     'Percorso di rclone, usato per FTP, SFTP, WebDAV, S3 e SMB non montate':
         'Path of rclone, used for FTP, SFTP, WebDAV, S3 and unmounted SMB',
+    'rclone: niente ripresa dei file grandi (ripartono da capo)':
+        'rclone: no resume for large files (they start over)',
+    'rclone: dimensione da cui un file usa la ripresa (predefinita 64)':
+        'rclone: size from which a file uses resume (default 64)',
+    'File da {mb} MiB in su: ripresa dal punto esatto ({method}); file più piccoli: rclone.':
+        'Files of {mb} MiB and up: resume from the exact point ({method}); smaller files: rclone.',
+    'Elenco dei file grandi non riuscito: {err}':
+        'Listing of large files failed: {err}',
+    'Ripresa dei file grandi: sì ({method})':
+        'Resume for large files: yes ({method})',
+    'Ripresa dei file grandi: non disponibile per questa destinazione, un file interrotto riparte da capo.':
+        'Resume for large files: not available for this destination, an interrupted file starts over.',
+    'Completato con ripresa: {name}':
+        'Completed with resume: {name}',
+    'Ripresa dei file grandi non disponibile: {err}':
+        'Resume for large files not available: {err}',
+    'In pausa: riprendendo, i file grandi continuano dal punto in cui erano.':
+        'Paused: when resumed, large files continue from where they stopped.',
+    'Ripresa di {name} da {done} su {total}':
+        'Resuming {name} from {done} of {total}',
+    'Lettura dalla VM interrotta (rclone cat).':
+        'Reading from the VM was interrupted (rclone cat).',
+    '{name}: {err}':
+        '{name}: {err}',
+    '{name}: {err}. Nuovo tentativo {n}/{tot} tra {secs} s, dal punto raggiunto...':
+        '{name}: {err}. Retry {n}/{tot} in {secs} s, from the point reached...',
+    'Ripresa dei file grandi anche con rclone':
+        'Resume large files with rclone too',
+    'FTP/FTPS, SFTP con shell e WebDAV Nextcloud: un file grande interrotto riparte dal punto raggiunto invece che da capo':
+        'FTP/FTPS, SFTP with a shell and Nextcloud WebDAV: an interrupted large file continues from the point reached instead of starting over',
+    'Soglia dei file grandi':
+        'Large file threshold',
+    'Da questa dimensione un file usa la ripresa; i più piccoli li copia rclone':
+        'From this size a file uses resume; smaller ones are copied by rclone',
+    "Dimensione inattesa dopo l'invio di {name}: {got} invece di {total}":
+        'Unexpected size after sending {name}: {got} instead of {total}',
+    'Scrittura sulla destinazione non riuscita: {err}':
+        'Writing to the destination failed: {err}',
+    'Rinomina finale non riuscita: {err}':
+        'Final rename failed: {err}',
+    'WebDAV: risposta inattesa {status} a PROPFIND':
+        'WebDAV: unexpected response {status} to PROPFIND',
+    'Ripresa WebDAV non allineata ai blocchi.':
+        'WebDAV resume not aligned to chunks.',
+    'WebDAV: impossibile creare la cartella di upload ({status}).':
+        'WebDAV: cannot create the upload folder ({status}).',
+    'WebDAV: assemblaggio del file non riuscito ({status}).':
+        'WebDAV: assembling the file failed ({status}).',
+    'La sorgente si è interrotta prima della fine del file.':
+        'The source stopped before the end of the file.',
+    'WebDAV: invio del blocco {n} non riuscito ({status}).':
+        'WebDAV: sending chunk {n} failed ({status}).',
 }

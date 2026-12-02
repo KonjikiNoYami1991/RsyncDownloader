@@ -37,7 +37,7 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 
 - **Dual pane**: remote on the left, local on the right. Download by drag and drop, with the «Download ▶» button or with Ctrl+D.
 - **Only rsync and SSH**: remote browsing uses `rsync --list-only`, so the server only needs `sshd` and `rsync`. It also works when files can only be read through `sudo`.
-- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app.
+- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP and Nextcloud.
 - **Smart retries**: network errors, timeouts and dropped SSH sessions are retried automatically with growing waits (10 s, 20 s, 40 s… up to 5 minutes).
 - **Checksum verification** at the end. It is a second, read-only pass that reports files that differ or are missing.
 - **Parallel transfers**: a large folder is split into subfolders, each with its own rsync. This uses more CPU cores for SSH encryption and more TCP streams.
@@ -300,7 +300,23 @@ How it works:
 - rclone reads the VM over SFTP with the profile's credentials. With *Use sudo* it starts `sudo -n sftp-server` on the VM.
 - Passwords reach rclone through environment variables, obscured with `rclone obscure -`: they never appear on the command line.
 - For services with special authentication (Google Drive, OneDrive…) configure a remote with `rclone config` and choose «Configured rclone remote».
-- With rclone an interrupted file starts over; files already complete are skipped. Verification uses `rclone check`: it compares hashes when source and destination share one, otherwise sizes. «Decide what to copy by checksum» makes it re-read the contents.
+- Verification uses `rclone check`: it compares hashes when source and destination share one, otherwise sizes. «Decide what to copy by checksum» makes it re-read the contents.
+
+#### Resuming large files with rclone
+
+On its own, rclone does not resume interrupted files: if a transfer fails it deletes the partial file and starts from zero next time. That is why large files (default threshold 64 MiB, adjustable in *rsync options*) do not go through rclone but through a resume engine that uses each protocol's native commands. The VM is read from the right point with `rclone cat --offset`, always streamed. Small files stay with rclone, which is more efficient for them.
+
+| Destination | Resume | How |
+|---|---|---|
+| FTP / FTPS | from the exact byte | `SIZE` of the partial, then `APPE` (append); at the end `RNFR/RNTO` and `MFMT` for the date |
+| SFTP with a shell (most SSH servers) | from the exact byte | `cat >> file.rsyncdl-partial` over SSH, then `mv` and `touch` |
+| Nextcloud WebDAV | from the last complete chunk | [chunked upload v2](https://github.com/nextcloud/documentation/blob/master/developer_manual/client_apis/WebDAV/chunking.rst): chunks already sent stay on the server for 24 hours and the server assembles them |
+| S3, generic WebDAV, unmounted SMB, SFTP without a shell | whole file | the protocol (or rclone) cannot append: the file starts over |
+
+- The file in progress is called `<name>.rsyncdl-partial` and only gets its real name once complete, so nobody sees truncated files under the final name.
+- If the source changes size in the meantime, the partial file is discarded.
+- «Test destination» tells you whether resume is available.
+- On the command line: `--resume-threshold MiB` changes the threshold, `--no-resume-large` turns it off.
 
 ### From the command line
 
@@ -424,6 +440,7 @@ Designed following WCAG 2.1/2.2 level AA.
 rsyncdl/
   core.py      engine: rsync backends, SSH, remote listing, jobs, Nextcloud, config (stdlib only)
   dest.py      destinations: SSH server (direct/bridge), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
+  resume.py    resume of large files for FTP/FTPS, SFTP with a shell, Nextcloud WebDAV
   cli.py       command line
   gui.py       PySide6 interface
   theme.py     palettes, SVG icons, style sheet, contrast
@@ -436,7 +453,7 @@ python3 -m venv .venv
 ```
 
 ```bash
-.venv/bin/pip install -e ".[gui]" pytest ruff
+.venv/bin/pip install -e ".[gui]" -r requirements-dev.txt
 ```
 
 ```bash

@@ -25,6 +25,13 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.2.0 - 2026-12-02
+    Aggiunto: ripresa dei file grandi anche con rclone (resume.py). FTP/FTPS con SIZE+APPE,
+    SFTP con shell con «cat >>» via SSH, WebDAV Nextcloud con l'upload a blocchi v2; la sorgente
+    si legge da un punto preciso con «rclone cat --offset». Soglia configurabile; i file piccoli
+    restano a rclone. «Prova destinazione» indica se la ripresa è disponibile.
+    Corretto: la cartella radice FTP viene creata prima della copia (alcuni rclone la rifiutano).
+
 1.1.0 - 2026-12-02
     Aggiunto: destinazioni remote senza passare dal disco locale. Server SSH (rsync lanciato
     sulla destinazione, copia diretta o ponte con tunnel SSH), share SMB/NFS montate o UNC con
@@ -66,7 +73,7 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __build_date__ = "2026-12-02"
 
 IS_WINDOWS = os.name == "nt"
@@ -515,6 +522,8 @@ class TransferOptions:
     retry_wait: int = 10         # secondi, raddoppia a ogni tentativo (max 5 minuti)
     timeout: int = 300           # --timeout di I/O
     excludes: list[str] = field(default_factory=list)
+    resume_large: bool = True    # rclone: ripresa dei file grandi con i comandi del protocollo
+    resume_threshold_mb: int = 64  # rclone: da questa dimensione un file usa la ripresa
     partial_dir: str = ".rsync-partial"
     extra_args: str = ""         # opzioni rsync aggiuntive (esperti)
 
@@ -529,6 +538,7 @@ class TransferOptions:
         o.retries = max(0, int(o.retries))
         o.retry_wait = max(1, int(o.retry_wait))
         o.timeout = max(0, int(o.timeout))
+        o.resume_threshold_mb = max(1, int(o.resume_threshold_mb))
         return o
 
 

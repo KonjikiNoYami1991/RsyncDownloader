@@ -36,6 +36,7 @@ import shlex
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -57,6 +58,7 @@ from .core import (
     _mount_table,
     _popen_flags,
     _rsh_quote,
+    _terminate,
     detect_fs,
     explain_ssh_error,
     human_duration,
@@ -65,6 +67,8 @@ from .core import (
     nc_excludes_for,
 )
 from .i18n import N_, _
+from .resume import FtpTarget, NextcloudTarget, Pump, ResumableTarget, ShellTarget, Stopped, nextcloud_split, \
+    parse_rate
 
 KINDS = ("local", "ssh", "smb", "nfs", "sftp", "ftp", "webdav", "s3", "rclone")
 KIND_LABELS = {
@@ -448,6 +452,9 @@ class RcloneJob(TransferJob):
         self.rclone = rclone
         self._src_prefix = src_prefix   # solo test: "" = sorgente locale
         self._env: dict[str, str] | None = None
+        self._small_max: str = ""        # --max-size della fase rclone quando i file grandi usano la ripresa
+        self._big_total = 0              # byte dei file grandi (per l'avanzamento complessivo)
+        self._done_before = 0            # byte già contati prima della fase in corso
 
     @property
     def dest_label(self) -> str:
@@ -499,6 +506,8 @@ class RcloneJob(TransferJob):
     def _prepare(self, ctx, opts, log_file, attempt):
         env = self._build_env(ctx)
         src, dst = self._paths()
+        if not opts.dry_run and attempt == 1:
+            self._ensure_root(dst, env)
         argv = [self.rclone, "copy", src, dst, "--use-json-log", "--log-level", "INFO", "--stats", "1s",
                 "--stats-log-level", "NOTICE", "--transfers", str(max(4, opts.parallel))]
         argv += self._common(ctx, opts)
@@ -508,7 +517,9 @@ class RcloneJob(TransferJob):
             argv.append("--checksum")
         if opts.dry_run:
             argv.append("--dry-run")
-        if attempt == 1:
+        if self._small_max:
+            argv += ["--max-size", self._small_max]
+        if attempt == 1 and not self.notes:
             self.notes = [_("Trasporto rclone: i file già completi vengono saltati; "
                             "un file interrotto riparte da capo.")]
         return argv, env
@@ -522,7 +533,7 @@ class RcloneJob(TransferJob):
             return line
         st = obj.get("stats")
         if isinstance(st, dict):
-            total = int(st.get("totalBytes") or 0)
+            total = int(st.get("totalBytes") or 0) + self._big_total
             done = int(st.get("bytes") or 0)
             cur = st.get("transferring") or []
             self.progress = Progress(
@@ -533,6 +544,8 @@ class RcloneJob(TransferJob):
             )
             return None
         msg = str(obj.get("msg", "")).strip()
+        if msg.startswith("Config file") and "not found" in msg:
+            return ""  # nessun rclone.conf: normale, i remote arrivano dalle variabili d'ambiente
         obj_name = obj.get("object")
         level = str(obj.get("level", "")).lower()
         if obj_name and level == "info":
@@ -552,6 +565,193 @@ class RcloneJob(TransferJob):
 
     def _paused_message(self) -> str:
         return _("In pausa: riprendendo, i file già completi vengono saltati.")
+
+    def _ensure_root(self, dst: str, env: dict[str, str]) -> None:
+        """Crea la cartella di destinazione: alcuni backend rifiutano una radice che non esiste ancora."""
+        d = self.dest
+        if d.kind == "ftp":
+            ftp = FtpTarget(d.host, d.port, d.user, d.password, d.ftp_tls, d.insecure_tls)
+            try:
+                ftp._mkdirs(dst[len(self._dst_prefix()):])
+            except Exception:  # se non riesce, sarà rclone a riportare l'errore vero
+                pass
+            finally:
+                ftp.close()
+            return
+        subprocess.run([self.rclone, "mkdir", dst], capture_output=True, env=env, timeout=120,
+                       stdin=subprocess.DEVNULL, creationflags=_popen_flags())
+
+    # -- ripresa dei file grandi -------------------------------------------- #
+    def _target_root(self) -> str:
+        return self._paths()[1][len(self._dst_prefix()):]
+
+    def resumable_target(self, ctx: SshContext) -> tuple[ResumableTarget, str] | None:
+        """(destinazione con ripresa, cartella radice sulla destinazione) oppure None se non possibile."""
+        d = self.dest
+        root = self._target_root()
+        if d.kind == "ftp":
+            return FtpTarget(d.host, d.port, d.user, d.password, d.ftp_tls, d.insecure_tls), root
+        if d.kind == "sftp":
+            target = ShellTarget(SshContext(dest_ssh_profile(d), ctx.backend))
+            if target.available():
+                return target, root
+            target.ctx.close()
+            return None
+        if d.kind == "webdav" and d.vendor == "nextcloud":
+            split = nextcloud_split(d.url, root)
+            if split:
+                server, userid, rel = split
+                return NextcloudTarget(server, userid, d.user, d.password, insecure=d.insecure_tls), rel
+        return None
+
+    def _list_big(self, ctx: SshContext, opts: TransferOptions, threshold: int) -> list[tuple[str, int, float | None]]:
+        src = self._paths()[0]
+        argv = [self.rclone, "lsjson", "-R", "--files-only", "--min-size", f"{threshold}B", src,
+                *self._filters(ctx, opts)]
+        cp = subprocess.run(argv, capture_output=True, env=self._build_env(ctx), timeout=None,
+                            stdin=subprocess.DEVNULL, creationflags=_popen_flags())
+        if cp.returncode != 0:
+            raise RsyncDlError(_("Elenco dei file grandi non riuscito: {err}", err=_decode(cp.stderr).strip()[-400:]))
+        out = []
+        for item in json.loads(_decode(cp.stdout) or "[]"):
+            out.append((str(item.get("Path", "")), int(item.get("Size") or 0), _parse_mtime(item.get("ModTime"))))
+        return out
+
+    def run(self, ctx, opts, on_progress=lambda j: None, on_line=lambda j, s: None, on_status=lambda j: None):
+        self._small_max, self._big_total, self._done_before = "", 0, 0
+        self.notes = []
+        target = None
+        if opts.resume_large and not opts.dry_run:
+            try:
+                target = self.resumable_target(ctx)
+            except (OSError, RsyncDlError) as exc:
+                on_line(self, "i " + _("Ripresa dei file grandi non disponibile: {err}", err=exc))
+        if target is None:
+            return super().run(ctx, opts, on_progress, on_line, on_status)
+        tgt, root = target
+        threshold = opts.resume_threshold_mb * 1024 * 1024
+        try:
+            big = self._list_big(ctx, opts, threshold)
+        except RsyncDlError as exc:
+            tgt.close()
+            on_line(self, "i " + str(exc))
+            return super().run(ctx, opts, on_progress, on_line, on_status)
+        self._small_max = f"{threshold - 1}B"
+        self._big_total = sum(size for _r, size, _m in big)
+        self.notes = [_("File da {mb} MiB in su: ripresa dal punto esatto ({method}); file più piccoli: rclone.",
+                        mb=opts.resume_threshold_mb, method=tgt.name)]
+        try:
+            res = super().run(ctx, opts, on_progress, on_line, on_status)
+            if res.status not in ("done", "warning") or not big:
+                return res
+            big_res = self._run_big(ctx, opts, tgt, root, big, on_progress, on_line, on_status)
+            if big_res.status == "done" and res.status == "warning":
+                big_res.status, big_res.message = "warning", res.message
+            big_res.attempts = max(big_res.attempts, res.attempts)
+            big_res.elapsed += res.elapsed
+            big_res.log_path = res.log_path
+            self.status, self.result = big_res.status, big_res
+            on_status(self)
+            return big_res
+        finally:
+            tgt.close()
+            if isinstance(tgt, ShellTarget):
+                tgt.ctx.close()
+
+    def _run_big(self, ctx, opts, tgt: ResumableTarget, root: str, big, on_progress, on_line, on_status):
+        from .core import JobResult
+
+        t0 = time.monotonic()
+        src_base = self._paths()[0]
+        small_done = self.progress.bytes_done
+        done_bytes = 0
+        grand = max(1, small_done + self._big_total)
+        rate = parse_rate(opts.bwlimit)
+        speed_t0, speed_bytes = time.monotonic(), 0
+        attempts_max = 1
+        self.status = "running"
+        on_status(self)
+
+        def account(n: int) -> None:
+            nonlocal done_bytes, speed_bytes
+            done_bytes += n
+            speed_bytes += n
+            el = max(0.001, time.monotonic() - speed_t0)
+            speed = speed_bytes / el
+            left = self._big_total - done_bytes
+            self.progress = Progress(bytes_done=small_done + done_bytes, percent=int((small_done + done_bytes) * 100
+                                     / grand), speed=human_size(speed) + "/s",
+                                     eta=human_duration(left / speed) if speed > 0 else "",
+                                     current_file=self.progress.current_file,
+                                     files_done=self.progress.files_done, total_files=self.progress.total_files)
+            on_progress(self)
+
+        for rel, size, mtime in big:
+            src_file = src_base if not rel or not self.src_is_dir else posixpath.join(src_base, rel)
+            if not self.src_is_dir:
+                rel = posixpath.basename(self.sources[0])
+            dest_rel = posixpath.join(root, rel) if root else rel
+            self.progress.current_file = rel
+            wait = opts.retry_wait
+            attempt = 0
+            while True:
+                attempt += 1
+                attempts_max = max(attempts_max, attempt)
+                proc = None
+                before = done_bytes
+                try:
+                    if tgt.final_size(dest_rel) == size:
+                        account(size)
+                        break
+                    offset = tgt.resume_offset(dest_rel, size)
+                    if offset:
+                        on_line(self, "↻ " + _("Ripresa di {name} da {done} su {total}", name=rel,
+                                               done=human_size(offset), total=human_size(size)))
+                    account(offset)
+                    if offset < size:
+                        argv = [self.rclone, "cat", "--offset", str(offset), src_file]
+                        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                stdin=subprocess.DEVNULL, env=self._build_env(ctx),
+                                                creationflags=_popen_flags())
+                        self._proc = proc
+                        tgt.upload(dest_rel, offset, size, proc.stdout, Pump(self._stop, account, rate))
+                        if proc.wait() != 0:
+                            raise RsyncDlError(_("Lettura dalla VM interrotta (rclone cat)."))
+                    tgt.finalize(dest_rel, size, mtime)
+                    on_line(self, _("Completato con ripresa: {name}", name=rel))
+                    break
+                except Stopped:
+                    if proc is not None:
+                        _terminate(proc)
+                    self.status = "paused" if self._pause else "cancelled"
+                    msg = (_("In pausa: riprendendo, i file grandi continuano dal punto in cui erano.")
+                           if self._pause else _("Annullato."))
+                    return JobResult(self.status, -1, msg, attempts_max, time.monotonic() - t0)
+                except Exception as exc:  # rete, protocollo: si riprova dal punto raggiunto
+                    if proc is not None:
+                        _terminate(proc)
+                    done_bytes = before  # il prossimo giro riconta dal parziale sulla destinazione
+                    if self._stop.is_set():
+                        self.status = "paused" if self._pause else "cancelled"
+                        return JobResult(self.status, -1, _("In pausa: riprendendo, i file grandi continuano "
+                                                            "dal punto in cui erano.") if self._pause
+                                         else _("Annullato."), attempts_max, time.monotonic() - t0)
+                    if attempt > opts.retries:
+                        return JobResult("failed", -1, _("{name}: {err}", name=rel, err=exc), attempts_max,
+                                         time.monotonic() - t0)
+                    self.status = "retrying"
+                    on_status(self)
+                    on_line(self, "!! " + _("{name}: {err}. Nuovo tentativo {n}/{tot} tra {secs} s, dal punto "
+                                            "raggiunto...", name=rel, err=exc, n=attempt, tot=opts.retries, secs=wait))
+                    self._stop.wait(wait)
+                    wait = min(wait * 2, 300)
+                    self.status = "running"
+                    on_status(self)
+                finally:
+                    self._proc = None
+        self.progress.percent = 100
+        on_progress(self)
+        return JobResult("done", 0, _("Completato"), attempts_max, time.monotonic() - t0)
 
     def verify(self, ctx, opts, on_line=lambda j, s: None):
         env = self._build_env(ctx)
@@ -575,6 +775,19 @@ class RcloneJob(TransferJob):
             on_line(self, "≠ " + d)
         self.verified = True
         return len(diffs), diffs[:50]
+
+
+def _parse_mtime(value) -> float | None:
+    """ModTime di rclone (RFC 3339, anche con nanosecondi) -> secondi epoch."""
+    if not value:
+        return None
+    text = re.sub(r"(\.\d{6})\d+", r"\1", str(value)).replace("Z", "+00:00")
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
 
 
 def detect_sftp_server(ctx: SshContext) -> str:
@@ -819,6 +1032,19 @@ def test_destination(plan: DestinationPlan, ctx: SshContext, rclone_path: str = 
         if cp.returncode != 0:
             raise RsyncDlError(_("Destinazione non raggiungibile: ") + _decode(cp.stderr).strip()[-800:])
         info.append(_("Destinazione raggiungibile via rclone {ver}", ver=".".join(map(str, found[1]))))
+        probe = RcloneJob([ctx.profile.remote_start or "/"], plan.base_dir, dest=d, rclone=rclone)
+        try:
+            target = probe.resumable_target(ctx)
+        except (OSError, RsyncDlError):
+            target = None
+        if target:
+            info.append(_("Ripresa dei file grandi: sì ({method})", method=target[0].name))
+            target[0].close()
+            if isinstance(target[0], ShellTarget):
+                target[0].ctx.close()
+        else:
+            info.append(_("Ripresa dei file grandi: non disponibile per questa destinazione, un file interrotto "
+                          "riparte da capo."))
         if ctx.profile.use_sudo:
             info.append(_("Lettura dalla VM con sudo tramite: {cmd}", cmd="sudo -n " + detect_sftp_server(ctx)))
     return info + plan.notes
