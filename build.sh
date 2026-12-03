@@ -12,6 +12,10 @@
 # Codici:   0 ok, 1 errore di build, 2 dipendenze mancanti, 3 selftest fallito
 # Richiede: python3 >= 3.9 con venv. Su Linux la GUI richiede le librerie Qt di sistema
 #           (vedi install.sh). rsync NON viene incluso: si usa quello del sistema.
+# Firma macOS (facoltativa): con MACOS_SIGN_IDENTITY="Developer ID Application: Nome (TEAMID)"
+#           e il certificato nel portachiavi, PyInstaller firma app e CLI con hardened runtime e
+#           timestamp; anche il .dmg viene firmato. La notarizzazione è un passo a parte:
+#           packaging/notarize_macos.sh (vedi README, «Firma digitale»).
 # =============================================================================
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -37,7 +41,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --update) UPDATE=1 ;;
     --onefile) ONEFILE=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) die 1 "opzione sconosciuta: $1" ;;
   esac
   shift
@@ -98,6 +102,12 @@ build() {
                 --distpath "dist/$NAME" --icon "$SCRIPT_DIR/$icon"
                 --add-data "$SCRIPT_DIR/rsyncdl/resources:rsyncdl/resources"
                 --exclude-module tkinter)
+  if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+    [[ "$OS" == "darwin" ]] || die 1 "MACOS_SIGN_IDENTITY vale solo su macOS"
+    log "Firma con: $MACOS_SIGN_IDENTITY"
+    common+=(--codesign-identity "$MACOS_SIGN_IDENTITY"
+             --osx-entitlements-file "$SCRIPT_DIR/packaging/macos/entitlements.plist")
+  fi
   log "PyInstaller: GUI"
   "$VPY" -m PyInstaller "${common[@]}" "${mode[@]}" --windowed --name RsyncDownloader packaging/rsyncdl_gui.py
   log "PyInstaller: CLI"
@@ -126,12 +136,23 @@ fi
 log "Selftest CLI: $cli_bin"
 "$cli_bin" --version || { restore_lock; die 3 "selftest della CLI fallito"; }
 
+if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+  log "Verifico le firme"
+  for signed in "dist/$NAME/RsyncDownloader.app" "$cli_bin"; do
+    [[ -e "$signed" ]] || continue
+    codesign --verify --deep --strict --verbose=2 "$signed" || { restore_lock; die 1 "firma non valida: $signed"; }
+  done
+fi
+
 cp -f README.md "dist/$NAME/" 2>/dev/null || true
 log "Creo l'archivio"
 tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
 if [[ "$OS" == "darwin" ]] && command -v hdiutil >/dev/null 2>&1; then
   log "Creo l'immagine disco .dmg"
   hdiutil create -volname "RsyncDownloader $VERSION" -srcfolder "dist/$NAME" -ov -format UDZO "dist/$NAME.dmg" >/dev/null
+  if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+    codesign --force --sign "$MACOS_SIGN_IDENTITY" --timestamp "dist/$NAME.dmg"
+  fi
   (cd dist && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256")
 fi
 if command -v sha256sum >/dev/null; then
