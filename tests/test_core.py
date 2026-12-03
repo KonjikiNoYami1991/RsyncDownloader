@@ -60,6 +60,13 @@ def test_parse_progress():
     p = parse_progress("  1.000.000 100%  1,00MB/s 0:00:01 (xfr#1, ir-chk=1000/1002)")
     assert p and p.bytes_done == 1000000 and p.total_files == 1002
     assert parse_progress("sent 1,234 bytes  received 5 bytes") is None
+    # rsync 3.5.2: unità esplicite (NEWS, «Human-readable output ...»)
+    p = parse_progress("    782,448B 100%  113,295B/s    0:00:00 (xfr#1, to-chk=0/2)")
+    assert p and p.bytes_done == 782448 and p.percent == 100 and p.speed == "113,295B/s" and p.total_files == 2
+    p = parse_progress("     46.7Mi  37%   48.8MiB/s    0:00:01")
+    assert p and p.percent == 37 and 46 * 1024 ** 2 < p.bytes_done < 47 * 1024 ** 2
+    p = parse_progress("  1,000B   1%  10B/s  ??:??:??")
+    assert p and p.eta == "" and p.bytes_done == 1000
 
 
 def test_nextcloud_excludes():

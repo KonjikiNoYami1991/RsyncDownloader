@@ -25,6 +25,12 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.4.1 - 2026-12-03
+    Corretto: avanzamento con rsync 3.5.2 e successivi, che scrivono le unità nei valori
+    (es. «782,448B», «113,295B/s»); a trasferimento riuscito l'avanzamento va sempre al 100%.
+    Corretto (macOS): build.sh senza «timeout», data dei file con touch BSD, percorsi /private.
+    Aggiunto: workflow GitHub Actions con test, build per 5 piattaforme e release sui tag.
+
 1.4.0 - 2026-12-03
     Aggiunto: ripresa dei file grandi verso qualsiasi server WebDAV che la permetta, con il
     metodo scelto interrogando il server: protocollo TUS, SabreDAV PATCH (append) oppure PUT con
@@ -86,8 +92,8 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.4.0"
-__build_date__ = "2026-12-02"
+__version__ = "1.4.1"
+__build_date__ = "2026-12-03"
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -1053,11 +1059,13 @@ def nc_is_excluded(path: str, datadir: str, opts: TransferOptions) -> bool:
 # --------------------------------------------------------------------------- #
 # Lavori di trasferimento                                                       #
 # --------------------------------------------------------------------------- #
-# Esempio: "    557,580,288  21%   26.54MB/s    0:01:10 (xfr#3, to-chk=15/42)"
+# Esempi:  rsync <= 3.4: "    557,580,288  21%   26.54MB/s    0:01:10 (xfr#3, to-chk=15/42)"
+#          rsync >= 3.5.2: "    782,448B 100%  113,295B/s    0:00:00 (xfr#1, to-chk=0/2)"  (con -h: "46.7Mi")
 _PROGRESS_RE = re.compile(
-    r"^\s*([\d,.]+)\s+(\d{1,3})%\s+(\S+/s)\s+(\d+:\d\d:\d\d)"
+    r"^\s*([\d,.]+)([KMGTPE]?i?B?)\s+(\d{1,3})%\s+(\S+/s)\s+([\d?]+:[\d?]{2}:[\d?]{2})"
     r"(?:\s+\(xfr#(\d+),\s*(?:ir|to)-chk=(\d+)/(\d+)\))?"
 )
+_UNIT = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4, "P": 1024 ** 5, "E": 1024 ** 6}
 
 
 @dataclass
@@ -1076,9 +1084,17 @@ def parse_progress(line: str) -> Progress | None:
     m = _PROGRESS_RE.match(line)
     if not m:
         return None
-    b, pct, speed, eta, xfr, chk, tot = m.groups()
+    b, unit, pct, speed, eta, xfr, chk, tot = m.groups()
+    prefix = unit.rstrip("B").rstrip("i")
+    if prefix:  # formato leggibile (-h): 46.7Mi -> byte (approssimati)
+        try:
+            done = int(float(b.replace(",", "")) * _UNIT[prefix])
+        except ValueError:
+            done = 0
+    else:
+        done = int(b.replace(",", "").replace(".", ""))
     return Progress(
-        bytes_done=int(b.replace(",", "").replace(".", "")), percent=int(pct), speed=speed, eta=eta,
+        bytes_done=done, percent=int(pct), speed=speed, eta="" if "?" in eta else eta,
         files_done=int(xfr or 0), to_check=int(chk or 0), total_files=int(tot or 0),
     )
 
@@ -1463,6 +1479,8 @@ class TransferJob:
                     retried_once = True
                 if status == "done":
                     msg = _("Completato") + (_(" (prova, nessun file scritto)") if opts.dry_run else "")
+                    self.progress.percent = 100  # anche se il formato dell'avanzamento cambiasse
+                    on_progress(self)
                     break
                 if status != "retry":
                     break

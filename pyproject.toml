@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rsyncdl"
-version = "1.4.0"
+version = "1.4.1"
 description = "Navigatore a doppio pannello e downloader rsync over SSH (Linux, macOS, Windows)"
 readme = "README.md"
 requires-python = ">=3.9"
