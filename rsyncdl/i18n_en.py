@@ -1304,8 +1304,6 @@ EN: dict[str, str] = {
         'The source stopped before the end of the file.',
     'WebDAV: invio del blocco {n} non riuscito ({status}).':
         'WebDAV: sending chunk {n} failed ({status}).',
-    'FTP/FTPS, SFTP con shell, WebDAV Nextcloud e S3: un file grande interrotto riparte dal punto raggiunto invece che da capo':
-        'FTP/FTPS, SFTP with a shell, Nextcloud WebDAV and S3: an interrupted large file continues from the point reached instead of starting over',
     'S3: elenco degli upload in corso non riuscito ({err}).':
         'S3: listing ongoing uploads failed ({err}).',
     'S3: risposta inattesa {status}.':
@@ -1320,4 +1318,18 @@ EN: dict[str, str] = {
         'S3: starting the upload failed ({err}).',
     'S3: invio della parte {n} non riuscito ({err}).':
         'S3: sending part {n} failed ({err}).',
+    'FTP/FTPS, SFTP con shell, WebDAV (Nextcloud, TUS, SabreDAV, Apache) e S3: un file grande interrotto riparte dal punto raggiunto invece che da capo':
+        'FTP/FTPS, SFTP with a shell, WebDAV (Nextcloud, TUS, SabreDAV, Apache) and S3: an interrupted large file continues from the point reached instead of starting over',
+    'WebDAV: risposta inattesa {status} a HEAD':
+        'WebDAV: unexpected response {status} to HEAD',
+    'Questo server WebDAV non permette la ripresa.':
+        'This WebDAV server does not allow resuming.',
+    'WebDAV: invio del segmento non riuscito ({status}).':
+        'WebDAV: sending the segment failed ({status}).',
+    "TUS: creazione dell'upload non riuscita ({status}).":
+        'TUS: creating the upload failed ({status}).',
+    'TUS: invio non accettato ({status}).':
+        'TUS: upload not accepted ({status}).',
+    'WebDAV: rinomina finale non riuscita ({status}).':
+        'WebDAV: final rename failed ({status}).',
 }

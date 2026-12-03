@@ -37,7 +37,7 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 
 - **Dual pane**: remote on the left, local on the right. Download by drag and drop, with the «Download ▶» button or with Ctrl+D.
 - **Only rsync and SSH**: remote browsing uses `rsync --list-only`, so the server only needs `sshd` and `rsync`. It also works when files can only be read through `sudo`.
-- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP, Nextcloud and S3.
+- **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP, WebDAV and S3.
 - **Smart retries**: network errors, timeouts and dropped SSH sessions are retried automatically with growing waits (10 s, 20 s, 40 s… up to 5 minutes).
 - **Checksum verification** at the end. It is a second, read-only pass that reports files that differ or are missing.
 - **Parallel transfers**: a large folder is split into subfolders, each with its own rsync. This uses more CPU cores for SSH encryption and more TCP streams.
@@ -312,10 +312,12 @@ On its own, rclone does not resume interrupted files: if a transfer fails it del
 | SFTP with a shell (most SSH servers) | from the exact byte | `cat >> file.rsyncdl-partial` over SSH, then `mv` and `touch` |
 | Nextcloud WebDAV | from the last complete chunk | [chunked upload v2](https://github.com/nextcloud/documentation/blob/master/developer_manual/client_apis/WebDAV/chunking.rst): chunks already sent stay on the server for 24 hours and the server assembles them |
 | S3 and compatible (AWS, MinIO, Ceph, Wasabi, Cloudflare R2…) | from the last complete part | multipart upload: parts already uploaded stay on the server, the app lists them and continues from the first missing one |
-| Generic WebDAV, unmounted SMB, SFTP without a shell | whole file | the protocol (or rclone) cannot append: the file starts over |
+| Generic WebDAV supporting [TUS](https://tus.io), [SabreDAV PATCH](https://sabre.io/dav/http-patch/) or `PUT` with `Content-Range` (e.g. Apache mod_dav) | from the last confirmed segment | the method is chosen by asking the server; `Content-Range` is used only if a test on a temporary file proves the server really appends |
+| WebDAV with none of these methods (e.g. nginx), unmounted SMB, SFTP without a shell | whole file | the protocol cannot append: the file starts over |
 
 - The file in progress is called `<name>.rsyncdl-partial` and only gets its real name once complete, so nobody sees truncated files under the final name.
 - If the source changes size in the meantime, the partial file is discarded.
+- **Generic WebDAV**: data is sent in 16 MiB segments and every segment confirmed by the server is kept. With TUS the upload address is remembered between runs. Tested on Apache 2.4 (mod_dav) and on nginx, which is correctly detected as «no resume».
 - **S3**:
   - parts of at least 5 MiB (the S3 minimum), at most 1000 per file, so an interruption loses at most one part;
   - you need the key pair, in the form or in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`; with IAM-role credentials resume is not available;
@@ -446,7 +448,7 @@ Designed following WCAG 2.1/2.2 level AA.
 rsyncdl/
   core.py      engine: rsync backends, SSH, remote listing, jobs, Nextcloud, config (stdlib only)
   dest.py      destinations: SSH server (direct/bridge), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
-  resume.py    resume of large files for FTP/FTPS, SFTP with a shell, Nextcloud WebDAV, S3 (multipart)
+  resume.py    resume of large files for FTP/FTPS, SFTP with a shell, WebDAV (Nextcloud, TUS, SabreDAV, Content-Range), S3 (multipart)
   cli.py       command line
   gui.py       PySide6 interface
   theme.py     palettes, SVG icons, style sheet, contrast

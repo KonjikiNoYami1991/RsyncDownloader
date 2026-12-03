@@ -37,7 +37,7 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 
 - **Doppio pannello**: remoto a sinistra, locale a destra. Si scarica con il trascinamento, con il pulsante «Scarica ▶» o con Ctrl+D.
 - **Solo rsync e SSH**: la navigazione remota usa `rsync --list-only`, quindi sul server servono soltanto `sshd` e `rsync`. Funziona anche quando i file si leggono solo con `sudo`.
-- **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso, e anche per i file grandi verso FTP/FTPS, SFTP, Nextcloud e S3.
+- **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso, e anche per i file grandi verso FTP/FTPS, SFTP, WebDAV e S3.
 - **Retry intelligenti**: rete, timeout e SSH caduto si ritentano da soli, con attesa crescente (10 s, 20 s, 40 s… fino a 5 minuti).
 - **Verifica a checksum** al termine. È un secondo passaggio in sola lettura che segnala i file diversi o mancanti.
 - **Trasferimenti paralleli**: una cartella grande si divide in sottocartelle, ognuna con il suo rsync. Così si usano più core per la cifratura SSH e più flussi TCP.
@@ -312,10 +312,12 @@ Da solo rclone non riprende i file interrotti: se un trasferimento fallisce canc
 | SFTP con shell (la maggior parte dei server SSH) | dal byte esatto | `cat >> file.rsyncdl-partial` via SSH, poi `mv` e `touch` |
 | WebDAV Nextcloud | dall'ultimo blocco completo | [upload a blocchi v2](https://github.com/nextcloud/documentation/blob/master/developer_manual/client_apis/WebDAV/chunking.rst): i blocchi già inviati restano sul server per 24 ore e il server li assembla |
 | S3 e compatibili (AWS, MinIO, Ceph, Wasabi, Cloudflare R2…) | dall'ultima parte completa | upload multipart: le parti già caricate restano sul server, il programma le elenca e riparte dalla prima mancante |
-| WebDAV generico, SMB non montata, SFTP senza shell | file intero | il protocollo (o rclone) non permette di accodare: il file riparte da capo |
+| WebDAV generico che supporta [TUS](https://tus.io), [SabreDAV PATCH](https://sabre.io/dav/http-patch/) o `PUT` con `Content-Range` (es. Apache mod_dav) | dall'ultimo segmento confermato | il metodo si sceglie interrogando il server; `Content-Range` si usa solo se una prova su un file temporaneo dimostra che il server accoda davvero |
+| WebDAV senza nessuno di questi metodi (es. nginx), SMB non montata, SFTP senza shell | file intero | il protocollo non permette di accodare: il file riparte da capo |
 
 - Il file in corso si chiama `<nome>.rsyncdl-partial` e prende il nome vero solo a copia finita, così nessuno vede file troncati col nome definitivo.
 - Se la sorgente cambia dimensione nel frattempo, il parziale viene scartato.
+- **WebDAV generico**: i dati partono a segmenti da 16 MiB e ogni segmento confermato dal server resta acquisito. Con TUS l'indirizzo dell'upload viene ricordato tra un avvio e l'altro. Provato su Apache 2.4 (mod_dav) e su nginx, dove viene correttamente riconosciuto come «senza ripresa».
 - **S3**:
   - parti da almeno 5 MiB (il minimo di S3), al massimo 1000 per file, quindi un'interruzione fa perdere al massimo una parte;
   - serve la coppia di chiavi, nel modulo oppure in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`; con credenziali da ruolo IAM la ripresa non è disponibile;
@@ -446,7 +448,7 @@ Progettata seguendo le WCAG 2.1/2.2 livello AA.
 rsyncdl/
   core.py      motore: backend rsync, SSH, elenco remoto, lavori, Nextcloud, config (solo stdlib)
   dest.py      destinazioni: server SSH (diretto/ponte), SMB/NFS, rclone (SFTP, FTP, WebDAV, S3...)
-  resume.py    ripresa dei file grandi per FTP/FTPS, SFTP con shell, WebDAV Nextcloud, S3 (multipart)
+  resume.py    ripresa dei file grandi per FTP/FTPS, SFTP con shell, WebDAV (Nextcloud, TUS, SabreDAV, Content-Range), S3 (multipart)
   cli.py       riga di comando
   gui.py       interfaccia PySide6
   theme.py     palette, icone SVG, foglio di stile, contrasti

@@ -15,8 +15,12 @@ WebDAV Nextcloud    upload a blocchi v2: i blocchi già caricati restano sul ser
                     e vengono saltati; il server li assembla con MOVE
 S3 e compatibili    upload multipart: le parti già caricate restano sul server (ListParts) e si
                     riparte dalla prima mancante; firma AWS SigV4; annullando, l'upload è abortito
-altre               nessuna ripresa possibile: il file riparte da capo (WebDAV generico,
-                    SMB non montata, SFTP senza shell, S3 con credenziali da ruolo IAM)
+WebDAV generico     scelto interrogando il server: TUS (Upload-Offset), SabreDAV PATCH
+                    (X-Update-Range: append) o PUT con Content-Range (es. Apache mod_dav,
+                    attivato solo se una prova dimostra che il server accoda davvero)
+altre               nessuna ripresa possibile: il file riparte da capo (WebDAV senza nessuno
+                    dei metodi sopra, es. nginx; SMB non montata; SFTP senza shell; S3 con
+                    credenziali da ruolo IAM)
 ==================  ==========================================================================
 
 Il file in corso ha nome ``<nome>.rsyncdl-partial`` e prende il nome definitivo solo a fine
@@ -735,3 +739,275 @@ class S3Target(ResumableTarget):
         uid = self._uploads.pop(rel, (None, {}))[0] or self._find_upload(rel)
         if uid:
             self._abort(rel, uid)
+
+
+# --------------------------------------------------------------------------- #
+# WebDAV generico: TUS, SabreDAV PATCH o PUT con Content-Range                  #
+# --------------------------------------------------------------------------- #
+class WebDavTarget(ResumableTarget):
+    """WebDAV di qualsiasi server: il metodo di ripresa si sceglie interrogando il server.
+
+    1. TUS (protocollo aperto per upload riprendibili): il server annuncia ``Tus-Version``;
+    2. SabreDAV PATCH con ``X-Update-Range: append``: annunciato nell'intestazione ``DAV:``;
+    3. PUT con ``Content-Range``: non standard, lo usa per esempio mod_dav di Apache; si attiva
+       solo se una prova su un file temporaneo dimostra che il server accoda davvero
+       (nginx, per esempio, risponde 501 e lascia il file intatto).
+    I dati si inviano a segmenti: ogni segmento confermato dal server resta acquisito.
+    """
+
+    SEGMENT = 16 * 1024 * 1024
+
+    def __init__(self, base_url: str, user: str, password: str, insecure: bool = False, timeout: float = 120,
+                 segment: int = SEGMENT, state_file: str | None = None):
+        u = urlsplit(base_url)
+        self.scheme, self.netloc, self.base = u.scheme, u.netloc, u.path.rstrip("/")
+        self.user, self.password = user, password
+        self.insecure, self.timeout, self.segment = insecure, timeout, segment
+        self.method: str | None = None
+        self.state_file = state_file
+        self.name = "webdav"
+
+    # -- HTTP --------------------------------------------------------------- #
+    def _conn(self, netloc: str | None = None, scheme: str | None = None) -> http.client.HTTPConnection:
+        netloc, scheme = netloc or self.netloc, scheme or self.scheme
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            return http.client.HTTPSConnection(netloc, timeout=self.timeout, context=ctx)
+        return http.client.HTTPConnection(netloc, timeout=self.timeout)
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        h = {}
+        if self.user or self.password:
+            token = base64.b64encode(f"{self.user}:{self.password}".encode()).decode()
+            h["Authorization"] = f"Basic {token}"
+        h.update(extra or {})
+        return h
+
+    def _path(self, rel: str) -> str:
+        return f"{self.base}/{quote(rel.lstrip('/'))}"
+
+    def _abs(self, path: str) -> str:
+        return f"{self.scheme}://{self.netloc}{path}"
+
+    def _req(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None,
+             url: str | None = None) -> tuple[int, dict[str, str], bytes]:
+        scheme, netloc = self.scheme, self.netloc
+        if url:  # URL assoluto (es. Location di TUS)
+            u = urlsplit(url)
+            scheme, netloc, path = u.scheme, u.netloc, u.path + ("?" + u.query if u.query else "")
+        conn = self._conn(netloc, scheme)
+        try:
+            conn.request(method, path, body=body, headers=self._headers(headers))
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def _send(self, method: str, path: str, size: int, stream, pump: Pump, headers: dict[str, str],
+              url: str | None = None) -> tuple[int, dict[str, str]]:
+        scheme, netloc = self.scheme, self.netloc
+        if url:
+            u = urlsplit(url)
+            scheme, netloc, path = u.scheme, u.netloc, u.path + ("?" + u.query if u.query else "")
+        conn = self._conn(netloc, scheme)
+        try:
+            conn.putrequest(method, path)
+            for k, v in self._headers({**headers, "Content-Length": str(size)}).items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            sent = 0
+            for data in pump.chunks(stream, size):
+                conn.send(data)
+                sent += len(data)
+            if sent != size:
+                raise RsyncDlError(_("La sorgente si è interrotta prima della fine del file."))
+            r = conn.getresponse()
+            r.read()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}
+        finally:
+            conn.close()
+
+    # -- scelta del metodo -------------------------------------------------- #
+    def detect(self, probe_dir: str = "") -> str | None:
+        """Sceglie il metodo di ripresa; la prova Content-Range si fa in ``probe_dir`` (la destinazione)."""
+        self._probe_dir = probe_dir
+        status, h, _b = self._req("OPTIONS", self.base + "/")
+        if status in (200, 204) and "1.0.0" in h.get("tus-version", ""):
+            self.method = "tus"
+        elif "sabredav-partialupdate" in h.get("dav", "").lower():
+            self.method = "sabredav-patch"
+        elif self._probe_content_range():
+            self.method = "content-range"
+        else:
+            self.method = None
+        if self.method:
+            self.name = f"webdav {self.method}"
+        return self.method
+
+    def _probe_content_range(self) -> bool:
+        probe_dir = getattr(self, "_probe_dir", "")
+        self._mkcols(probe_dir)
+        probe = posixpath.join(probe_dir, f".rsyncdl-probe-{hashlib.sha1(str(time.time()).encode()).hexdigest()[:12]}")
+        path = self._path(probe)
+        try:
+            status, _h, _b = self._req("PUT", path, b"abc")
+            if status not in (200, 201, 204):
+                return False
+            status, _h, _b = self._req("PUT", path, b"def", {"Content-Range": "bytes 3-5/6"})
+            if status not in (200, 201, 204):
+                return False
+            status, _h, body = self._req("GET", path)
+            return status == 200 and body == b"abcdef"
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            try:
+                self._req("DELETE", path)
+            except (OSError, http.client.HTTPException):
+                pass
+
+    # -- stato TUS (l'URL dell'upload va ricordato tra un avvio e l'altro) ---- #
+    def _state(self) -> dict:
+        if not self.state_file:
+            return {}
+        try:
+            import json
+
+            with open(self.state_file, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self, data: dict) -> None:
+        if self.state_file:
+            import json
+            from pathlib import Path
+
+            from .core import atomic_write_text
+
+            atomic_write_text(Path(self.state_file), json.dumps(data, indent=1))
+
+    def _key(self, rel: str, total: int) -> str:
+        return f"{self._abs(self._path(rel))}|{total}"
+
+    # -- operazioni ---------------------------------------------------------- #
+    def _size(self, path: str) -> int | None:
+        status, h, _b = self._req("HEAD", path)
+        if status in (404, 410):
+            return None
+        if status not in (200, 204):
+            raise RsyncDlError(_("WebDAV: risposta inattesa {status} a HEAD", status=status))
+        return int(h.get("content-length", "0"))
+
+    def _mkcols(self, rel_dir: str) -> None:
+        cur = ""
+        for part in [p for p in rel_dir.split("/") if p]:
+            cur += "/" + part
+            self._req("MKCOL", self._path(cur))  # 405 = esiste già
+
+    def final_size(self, rel: str) -> int | None:
+        return self._size(self._path(rel))
+
+    def resume_offset(self, rel: str, total: int) -> int:
+        if self.method == "tus":
+            loc = self._state().get(self._key(rel, total))
+            if not loc:
+                return 0
+            status, h, _b = self._req("HEAD", "", headers={"Tus-Resumable": "1.0.0"}, url=loc)
+            if status not in (200, 204) or "upload-offset" not in h:
+                self._forget(rel, total)
+                return 0
+            return int(h["upload-offset"])
+        size = self._size(self._path(rel + PARTIAL_SUFFIX)) or 0
+        if size > total:
+            self.discard(rel)
+            return 0
+        return size
+
+    def _forget(self, rel: str, total: int) -> None:
+        state = self._state()
+        if state.pop(self._key(rel, total), None) is not None:
+            self._save_state(state)
+
+    def set_mtime(self, rel: str, mtime: float | None) -> None:
+        self._mtime = mtime
+
+    def upload(self, rel: str, offset: int, total: int, stream, pump: Pump) -> None:
+        if self.method is None:
+            raise RsyncDlError(_("Questo server WebDAV non permette la ripresa."))
+        self._mkcols(posixpath.dirname(rel))
+        if self.method == "tus":
+            self._upload_tus(rel, offset, total, stream, pump)
+            return
+        part = self._path(rel + PARTIAL_SUFFIX)
+        pos = offset
+        while pos < total:
+            size = min(self.segment, total - pos)
+            if pos == 0:
+                status, _h = self._send("PUT", part, size, stream, pump, {})
+            elif self.method == "sabredav-patch":
+                status, _h = self._send("PATCH", part, size, stream, pump, {
+                    "Content-Type": "application/x-sabredav-partialupdate", "X-Update-Range": "append"})
+            else:
+                status, _h = self._send("PUT", part, size, stream, pump,
+                                        {"Content-Range": f"bytes {pos}-{pos + size - 1}/{total}"})
+            if status not in (200, 201, 204):
+                raise RsyncDlError(_("WebDAV: invio del segmento non riuscito ({status}).", status=status))
+            pos += size
+
+    def _upload_tus(self, rel: str, offset: int, total: int, stream, pump: Pump) -> None:
+        state = self._state()
+        key = self._key(rel, total)
+        loc = state.get(key)
+        if not loc:
+            meta = "filename " + base64.b64encode(posixpath.basename(rel).encode()).decode()
+            if getattr(self, "_mtime", None):
+                meta += ",mtime " + base64.b64encode(str(int(self._mtime)).encode()).decode()
+            parent = self._path(posixpath.dirname(rel)).rstrip("/") + "/"
+            status, h, _b = self._req("POST", parent, b"", {"Tus-Resumable": "1.0.0", "Upload-Length": str(total),
+                                                          "Upload-Metadata": meta})
+            if status != 201 or "location" not in h:
+                raise RsyncDlError(_("TUS: creazione dell'upload non riuscita ({status}).", status=status))
+            from urllib.parse import urljoin
+
+            loc = urljoin(self._abs(parent), h["location"])
+            state[key] = loc
+            self._save_state(state)
+        pos = offset
+        while pos < total:
+            size = min(self.segment, total - pos)
+            status, h = self._send("PATCH", "", size, stream, pump, {
+                "Tus-Resumable": "1.0.0", "Upload-Offset": str(pos),
+                "Content-Type": "application/offset+octet-stream"}, url=loc)
+            if status != 204 or int(h.get("upload-offset", "-1")) != pos + size:
+                raise RsyncDlError(_("TUS: invio non accettato ({status}).", status=status))
+            pos += size
+
+    def finalize(self, rel: str, total: int, mtime: float | None) -> None:
+        if self.method == "tus":
+            self._forget(rel, total)
+        else:
+            got = self._size(self._path(rel + PARTIAL_SUFFIX))
+            if got != total:
+                raise RsyncDlError(_("Dimensione inattesa dopo l'invio di {name}: {got} invece di {total}",
+                                     name=rel, got=got, total=total))
+            status, _h, _b = self._req("MOVE", self._path(rel + PARTIAL_SUFFIX),
+                                       headers={"Destination": self._abs(self._path(rel)), "Overwrite": "T"})
+            if status not in (201, 204):
+                raise RsyncDlError(_("WebDAV: rinomina finale non riuscita ({status}).", status=status))
+        got = self.final_size(rel)
+        if got != total:
+            raise RsyncDlError(_("Dimensione inattesa dopo l'invio di {name}: {got} invece di {total}",
+                                 name=rel, got=got, total=total))
+
+    def discard(self, rel: str) -> None:
+        if self.method == "tus":
+            for key, loc in list(self._state().items()):
+                if key.startswith(self._abs(self._path(rel)) + "|"):
+                    self._req("DELETE", "", headers={"Tus-Resumable": "1.0.0"}, url=loc)
+                    self._forget(rel, int(key.rsplit("|", 1)[1]))
+            return
+        self._req("DELETE", self._path(rel + PARTIAL_SUFFIX))

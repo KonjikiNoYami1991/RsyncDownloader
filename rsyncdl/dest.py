@@ -75,6 +75,7 @@ from .resume import (
     S3Target,
     ShellTarget,
     Stopped,
+    WebDavTarget,
     nextcloud_split,
     parse_rate,
 )
@@ -617,11 +618,17 @@ class RcloneJob(TransferJob):
             return S3Target(d.s3_endpoint, d.s3_region, bucket, access, secret,
                             os.environ.get("AWS_SESSION_TOKEN", "") if not d.access_key else "",
                             path_style=path_style, insecure=d.insecure_tls), prefix
-        if d.kind == "webdav" and d.vendor == "nextcloud":
-            split = nextcloud_split(d.url, root)
-            if split:
-                server, userid, rel = split
-                return NextcloudTarget(server, userid, d.user, d.password, insecure=d.insecure_tls), rel
+        if d.kind == "webdav":
+            if d.vendor == "nextcloud":
+                split = nextcloud_split(d.url, root)
+                if split:
+                    server, userid, rel = split
+                    return NextcloudTarget(server, userid, d.user, d.password, insecure=d.insecure_tls), rel
+            # qualsiasi altro server WebDAV: TUS, SabreDAV PATCH o PUT con Content-Range, se li supporta
+            dav = WebDavTarget(d.url, d.user, d.password, insecure=d.insecure_tls,
+                               state_file=str(core_state_dir() / "tus-uploads.json"))
+            if dav.detect(root):
+                return dav, root
         return None
 
     def _list_big(self, ctx: SshContext, opts: TransferOptions, threshold: int) -> list[tuple[str, int, float | None]]:
@@ -801,6 +808,14 @@ class RcloneJob(TransferJob):
             on_line(self, "≠ " + d)
         self.verified = True
         return len(diffs), diffs[:50]
+
+
+def core_state_dir():
+    from .core import state_dir
+
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def _parse_mtime(value) -> float | None:

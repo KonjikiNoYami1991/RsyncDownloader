@@ -25,6 +25,12 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.4.0 - 2026-12-03
+    Aggiunto: ripresa dei file grandi verso qualsiasi server WebDAV che la permetta, con il
+    metodo scelto interrogando il server: protocollo TUS, SabreDAV PATCH (append) oppure PUT con
+    Content-Range (attivato solo se una prova su un file temporaneo dimostra che funziona, come
+    con Apache mod_dav). Invio a segmenti da 16 MiB: ogni segmento confermato resta acquisito.
+
 1.3.0 - 2026-12-02
     Aggiunto: ripresa dei file grandi verso S3 e compatibili tramite upload multipart (le parti
     già caricate restano sul server e si riparte dalla prima mancante), firma AWS SigV4 con la
@@ -80,7 +86,7 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __build_date__ = "2026-12-02"
 
 IS_WINDOWS = os.name == "nt"

@@ -352,3 +352,190 @@ def test_rclone_job_s3_resume(tmp_path, s3_server, monkeypatch):
     assert client.get_object(Bucket="bucket", Key="backup/data/small.txt")["Body"].read() == b"ciao"
     assert job.verify(ctx, opts)[0] == 0
     ctx.close()
+
+
+# ------------------------------------------------------- WebDAV generico ---
+class _DavStore:
+    def __init__(self, mode: str):
+        self.mode = mode          # tus | sabre | range | none
+        self.files: dict[str, bytearray] = {}
+        self.tus: dict[str, dict] = {}
+
+
+def _dav_handler(store: _DavStore):
+    import base64 as _b64
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _p(self) -> str:
+            return unquote(self.path.split("?")[0])
+
+        def _reply(self, code: int, body: bytes = b"", headers: dict | None = None) -> None:
+            self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _body(self) -> bytes:
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+        def do_OPTIONS(self):
+            h = {"DAV": "1, 2" + (", sabredav-partialupdate" if store.mode == "sabre" else "")}
+            if store.mode == "tus":
+                h.update({"Tus-Version": "1.0.0", "Tus-Resumable": "1.0.0", "Tus-Extension": "creation"})
+            self._reply(204, headers=h)
+
+        def do_MKCOL(self):
+            self._reply(201)
+
+        def do_PUT(self):
+            data, p = self._body(), self._p()
+            cr = self.headers.get("Content-Range")
+            if cr:
+                if store.mode != "range":
+                    return self._reply(501)  # come nginx
+                start = int(cr.split()[1].split("-")[0])
+                buf = store.files.setdefault(p, bytearray())
+                buf[start:start + len(data)] = data
+                return self._reply(204)
+            store.files[p] = bytearray(data)
+            self._reply(201)
+
+        def do_PATCH(self):
+            data, p = self._body(), self._p()
+            if store.mode == "sabre":
+                assert self.headers["X-Update-Range"] == "append"
+                store.files[p] += data
+                return self._reply(204)
+            up = store.tus.get(p)
+            if up is None:
+                return self._reply(404)
+            if int(self.headers["Upload-Offset"]) != len(up["data"]):
+                return self._reply(409)
+            up["data"] += data
+            if len(up["data"]) == up["length"]:
+                store.files[up["target"]] = up["data"]
+            self._reply(204, headers={"Upload-Offset": str(len(up["data"])), "Tus-Resumable": "1.0.0"})
+
+        def do_POST(self):
+            self._body()
+            meta = dict(x.split(" ") for x in self.headers["Upload-Metadata"].split(","))
+            name = _b64.b64decode(meta["filename"]).decode()
+            uid = f"/tus/{len(store.tus) + 1}"
+            store.tus[uid] = {"data": bytearray(), "length": int(self.headers["Upload-Length"]),
+                              "target": self._p().rstrip("/") + "/" + name}
+            self._reply(201, headers={"Location": uid, "Tus-Resumable": "1.0.0"})
+
+        def do_HEAD(self):
+            p = self._p()
+            if p in store.tus:
+                up = store.tus[p]
+                return self._reply(200, headers={"Upload-Offset": str(len(up["data"])),
+                                                 "Upload-Length": str(up["length"])})
+            if p not in store.files:
+                return self._reply(404)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(store.files[p])))
+            self.end_headers()
+
+        def do_GET(self):
+            p = self._p()
+            if p not in store.files:
+                return self._reply(404)
+            self._reply(200, bytes(store.files[p]))
+
+        def do_DELETE(self):
+            store.files.pop(self._p(), None)
+            store.tus.pop(self._p(), None)
+            self._reply(204)
+
+        def do_MOVE(self):
+            dst = unquote(self.headers["Destination"].split("://", 1)[1].split("/", 1)[1])
+            store.files["/" + dst] = store.files.pop(self._p())
+            self._reply(201)
+
+    return H
+
+
+@pytest.mark.parametrize("mode,method", [("tus", "tus"), ("sabre", "sabredav-patch"), ("range", "content-range"),
+                                         ("none", None)])
+def test_webdav_generic_resume(mode, method, tmp_path):
+    store = _DavStore(mode)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _dav_handler(store))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/dav"
+        state = str(tmp_path / "tus.json")
+        target = resume.WebDavTarget(url, "u", "pw", segment=resume.PIECE, state_file=state)
+        assert target.detect("backup") == method
+        assert not any(".rsyncdl-probe" in k for k in store.files)  # la prova non lascia file
+        if method is None:
+            return
+        data = os.urandom(4 * resume.PIECE + 321)
+        rel = "backup/sub/film.mkv"
+        target.set_mtime(rel, 1_700_000_000)
+        stop = StopAfter(2 * resume.PIECE + 1)
+        with pytest.raises(resume.Stopped):
+            target.upload(rel, target.resume_offset(rel, len(data)), len(data), io.BytesIO(data),
+                          resume.Pump(stop.event, stop))
+        # nuovo avvio: nuova istanza, stesso file di stato
+        t2 = resume.WebDavTarget(url, "u", "pw", segment=resume.PIECE, state_file=state)
+        assert t2.detect("backup") == method
+        off = t2.resume_offset(rel, len(data))
+        assert off == 3 * resume.PIECE  # tre segmenti confermati dal server (il terzo intero prima dello stop)
+        t2.upload(rel, off, len(data), io.BytesIO(data[off:]), resume.Pump(threading.Event(), lambda n: None))
+        t2.finalize(rel, len(data), 1_700_000_000)
+        assert sha(bytes(store.files["/dav/backup/sub/film.mkv"])) == sha(data)
+        assert not any(k.endswith(resume.PARTIAL_SUFFIX) for k in store.files)
+    finally:
+        srv.shutdown()
+
+
+DAV_URL = os.environ.get("RSYNCDL_TEST_DAV_URL", "")            # es. Apache mod_dav (Content-Range)
+DAV_NORANGE_URL = os.environ.get("RSYNCDL_TEST_DAV_NORANGE_URL", "")  # es. nginx dav (501)
+
+
+@pytest.mark.skipif(not DAV_NORANGE_URL, reason="imposta RSYNCDL_TEST_DAV_NORANGE_URL per provare un server reale")
+def test_real_webdav_without_range():
+    assert resume.WebDavTarget(DAV_NORANGE_URL, "", "").detect("") is None
+
+
+@pytest.mark.skipif(not (DAV_URL and RCLONE) or os.name == "nt",
+                    reason="imposta RSYNCDL_TEST_DAV_URL per provare un server reale")
+def test_real_webdav_rclone_job_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "log_dir", lambda: (tmp_path / "logs").mkdir(exist_ok=True) or tmp_path / "logs")
+    monkeypatch.setattr(core, "state_dir", lambda: tmp_path)
+    src = tmp_path / "vm" / "data"
+    src.mkdir(parents=True)
+    big = os.urandom(40 * 1024 * 1024 + 7)
+    (src / "big.iso").write_bytes(big)
+    (src / "small.txt").write_text("ciao")
+    sub = f"rsyncdl-test-{os.getpid()}"
+    ctx = SshContext(Profile(host="vm"), Backend("native", ["rsync"], ["ssh"]))
+    d = Destination(kind="webdav", url=DAV_URL, vendor="other", path=f"/{sub}")
+    opts = TransferOptions(resume_threshold_mb=1, bwlimit="8192", retry_wait=1)
+    job = dest.RcloneJob([str(src)], f"/{sub}", dest=d, rclone=RCLONE, src_prefix="")
+    lines: list[str] = []
+    t = threading.Thread(target=job.run, args=(ctx, opts), kwargs={"on_line": lambda j, s: lines.append(s)})
+    t.start()
+    end = time.monotonic() + 30
+    while time.monotonic() < end and job.progress.bytes_done < 20 * 1024 * 1024:
+        time.sleep(0.1)
+    job.stop(pause=True)
+    t.join(30)
+    assert job.status == "paused", "\n".join(lines)
+    job.reset_for_resume()
+    res = job.run(ctx, TransferOptions(resume_threshold_mb=1, retry_wait=1), on_line=lambda j, s: lines.append(s))
+    assert res.status == "done", "\n".join(lines)
+    assert any(s.startswith("↻") for s in lines), "\n".join(lines)
+    target = resume.WebDavTarget(DAV_URL, "", "")
+    status, _h, body = target._req("GET", target._path(f"{sub}/data/big.iso"))
+    assert status == 200 and sha(body) == sha(big)
+    assert job.verify(ctx, opts)[0] == 0
+    target._req("DELETE", target._path(sub) + "/")
+    ctx.close()
