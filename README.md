@@ -148,7 +148,22 @@ Trovi **RsyncDownloader** nel menu Start. Il programma cerca da solo cwRsync, MS
 
 > Con cwRsync e WSL la chiave privata deve avere permessi stretti. Se ssh la rifiuta («UNPROTECTED PRIVATE KEY»), copiala nella home di quell'ambiente: `~/.ssh` dentro WSL, oppure la cartella `.ssh` del profilo per cwRsync.
 
-### Eseguibili pronti
+### Versioni pronte (Releases)
+
+Nella pagina [Releases](https://github.com/KonjikiNoYami1991/RsyncDownloader/releases) trovi gli eseguibili già compilati:
+- Windows x64: `.zip`;
+- macOS Apple Silicon e Intel: `.dmg` o `.tar.gz`;
+- Linux x86_64 e ARM64: `.tar.gz`.
+
+Ognuno ha il suo checksum SHA256. rsync va installato a parte, come sopra.
+
+Gli eseguibili non sono firmati:
+- su **macOS**, se compare «danneggiato», esegui `xattr -dr com.apple.quarantine /Applications/RsyncDownloader.app`;
+- su **Windows**, SmartScreen chiede conferma: «Ulteriori informazioni» → «Esegui comunque».
+
+Le release le crea GitHub Actions (`.github/workflows/release.yml`). A ogni push esegue i test su Linux e macOS e costruisce e prova gli eseguibili su tutte e cinque le piattaforme. Quando si pubblica un tag `vX.Y.Z`, uguale a `__version__`, crea la release con le note prese dal changelog.
+
+### Eseguibili da compilare
 
 Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una cartella con `RsyncDownloader` (GUI) e `rsyncdl` (CLI), più archivio e SHA256. Vedi [Creare gli eseguibili](#creare-gli-eseguibili).
 

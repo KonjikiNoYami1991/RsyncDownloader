@@ -321,7 +321,10 @@ class ShellTarget(ResumableTarget):
         q, part = shlex.quote(rel), shlex.quote(rel + PARTIAL_SUFFIX)
         cmd = f"mv -f -- {part} {q}"
         if mtime:
-            cmd += f" && (touch -d @{int(mtime)} -- {q} 2>/dev/null || true)"
+            # GNU: touch -d @epoch ; BSD/macOS: touch -t AAAAMMGGhhmm.ss (in UTC)
+            stamp = datetime.fromtimestamp(int(mtime), timezone.utc).strftime("%Y%m%d%H%M.%S")
+            cmd += (f" && (touch -d @{int(mtime)} -- {q} 2>/dev/null || TZ=UTC touch -t {stamp} -- {q} "
+                    f"2>/dev/null || true)")
         cp = self._run(cmd)
         if cp.returncode != 0:
             raise RsyncDlError(_("Rinomina finale non riuscita: {err}", err=_decode(cp.stderr).strip()[-400:]))

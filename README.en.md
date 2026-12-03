@@ -148,7 +148,22 @@ You will find **RsyncDownloader** in the Start menu. The app looks for cwRsync, 
 
 > With cwRsync and WSL the private key must have strict permissions. If ssh rejects it («UNPROTECTED PRIVATE KEY»), copy it into that environment's home: `~/.ssh` inside WSL, or the profile's `.ssh` folder for cwRsync.
 
-### Ready-made executables
+### Prebuilt versions (Releases)
+
+The [Releases](https://github.com/KonjikiNoYami1991/RsyncDownloader/releases) page has ready-to-run executables:
+- Windows x64: `.zip`;
+- macOS Apple Silicon and Intel: `.dmg` or `.tar.gz`;
+- Linux x86_64 and ARM64: `.tar.gz`.
+
+Each comes with its SHA256 checksum. rsync must be installed separately, as above.
+
+The executables are not code-signed:
+- on **macOS**, if you see «damaged», run `xattr -dr com.apple.quarantine /Applications/RsyncDownloader.app`;
+- on **Windows**, SmartScreen asks for confirmation: «More info» → «Run anyway».
+
+Releases are made by GitHub Actions (`.github/workflows/release.yml`). On every push it runs the tests on Linux and macOS and builds and checks the executables on all five platforms. When a `vX.Y.Z` tag equal to `__version__` is pushed, it creates the release with notes taken from the changelog.
+
+### Building the executables yourself
 
 `build.sh` (Linux/macOS) or `build.bat`/`build.ps1` (Windows) produce a folder with `RsyncDownloader` (GUI) and `rsyncdl` (CLI), plus an archive and its SHA256. See [Building executables](#building-executables).
 

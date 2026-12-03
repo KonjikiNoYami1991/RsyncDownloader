@@ -1175,8 +1175,13 @@ def detect_fs(path: str) -> str:
         return ""
     best = ("", "", "")
     real = os.path.realpath(p)
+
+    def under(path: str, mnt: str) -> bool:
+        return path == mnt or path.startswith(mnt.rstrip("/") + "/")
+
     for dev, mnt, fstype in _mount_table():
-        if (real == mnt or real.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best[1]):
+        # confronto sia col percorso scritto sia con quello reale (es. macOS: /var -> /private/var)
+        if (under(real, mnt) or under(real, os.path.realpath(mnt)) or under(p, mnt)) and len(mnt) > len(best[1]):
             best = (dev, mnt, fstype)
     fstype = best[2].lower()
     if fstype.startswith("fuse.") and ("gvfs" in fstype or "smb" in best[0].lower()):

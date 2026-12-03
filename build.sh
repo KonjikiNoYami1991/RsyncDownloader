@@ -23,6 +23,12 @@ readonly LOCK="$SCRIPT_DIR/requirements.lock"
 UPDATE=0
 ONEFILE=0
 
+# timeout non esiste su macOS: si usa gtimeout (coreutils di Homebrew) se c'è, altrimenti nulla
+run_limited() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$@"
+  else shift; "$@"; fi
+}
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
 die() { log "ERRORE: $2"; exit "$1"; }
 trap 'log "Errore alla riga $LINENO: $BASH_COMMAND"' ERR
@@ -85,7 +91,7 @@ build() {
   log "Genero le icone"
   QT_QPA_PLATFORM=offscreen "$VPY" -m rsyncdl.gui --export-icons build/icons
   local icon="build/icons/icon.png"
-  [[ "$OS" == "darwin" ]] && icon="build/icons/icon.icns"
+  [[ "$OS" == "darwin" && -s build/icons/icon.icns ]] && icon="build/icons/icon.icns"
   local mode=(--onedir)
   [[ $ONEFILE -eq 1 ]] && mode=(--onefile)
   local common=(--noconfirm --clean --noupx --workpath build/pyi --specpath build/pyi
@@ -113,7 +119,7 @@ cli_bin="dist/$NAME/rsyncdl/rsyncdl"
 [[ "$OS" == "darwin" && -d "dist/$NAME/RsyncDownloader.app" ]] && \
   gui_bin="dist/$NAME/RsyncDownloader.app/Contents/MacOS/RsyncDownloader"
 log "Selftest GUI: $gui_bin"
-if ! QT_QPA_PLATFORM=offscreen timeout 120 "$gui_bin" --selftest; then
+if ! QT_QPA_PLATFORM=offscreen run_limited 120 "$gui_bin" --selftest; then
   restore_lock
   die 3 "selftest della GUI fallito"
 fi
@@ -123,6 +129,11 @@ log "Selftest CLI: $cli_bin"
 cp -f README.md "dist/$NAME/" 2>/dev/null || true
 log "Creo l'archivio"
 tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+if [[ "$OS" == "darwin" ]] && command -v hdiutil >/dev/null 2>&1; then
+  log "Creo l'immagine disco .dmg"
+  hdiutil create -volname "RsyncDownloader $VERSION" -srcfolder "dist/$NAME" -ov -format UDZO "dist/$NAME.dmg" >/dev/null
+  (cd dist && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256")
+fi
 if command -v sha256sum >/dev/null; then
   (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 else
