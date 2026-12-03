@@ -6,15 +6,6 @@
 #   GitHub Release con archivi, .dmg, checksum SHA256 e note ricavate dal changelog.
 # - avvio manuale (Actions → Build e release → Run workflow) con il campo «tag» compilato, es. v1.4.1:
 #   come sopra, ma il tag viene creato da GitHub Actions sul commit costruito e provato.
-#
-# Firma digitale (solo per le release, cioè tag o avvio manuale con «tag»):
-# - sempre: attestazione di provenienza Sigstore di ogni archivio (gh attestation verify);
-# - macOS, se ci sono i segreti MACOS_CERT_*: firma Developer ID con hardened runtime e, con i
-#   segreti MACOS_NOTARY_*, notarizzazione Apple del .dmg;
-# - Windows, se c'è il segreto WINDOWS_SIGN_STORETYPE: firma Authenticode con jsign (Azure Artifact
-#   Signing, SignPath, eSigner, Certum, .pfx, …).
-# Senza segreti i passi di firma vengono saltati e la build resta identica (non firmata).
-# Elenco dei segreti: README, sezione «Firma digitale degli eseguibili».
 name: Build e release
 
 on:
@@ -62,7 +53,7 @@ jobs:
       - name: Lint
         run: |
           python -m ruff check rsyncdl tests
-          if command -v shellcheck >/dev/null; then shellcheck -x -S style build.sh install.sh check.sh tests/fakessh.sh packaging/notarize_macos.sh; fi
+          if command -v shellcheck >/dev/null; then shellcheck -x -S style build.sh install.sh check.sh tests/fakessh.sh; fi
       - name: Test
         env:
           QT_QPA_PLATFORM: offscreen
@@ -81,64 +72,16 @@ jobs:
           - { name: macos-x86_64,  os: macos-15-intel }
           - { name: windows-x64,   os: windows-2025 }
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-      id-token: write      # attestazioni Sigstore (OIDC)
-      attestations: write
-    env:
-      IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Firme configurate?
-        id: sig
-        env:
-          HAS_MAC_CERT: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
-          HAS_MAC_NOTARY: ${{ secrets.MACOS_NOTARY_KEY_BASE64 != '' }}
-          HAS_WIN: ${{ secrets.WINDOWS_SIGN_STORETYPE != '' }}
-        shell: bash
-        run: |
-          mac=false; notary=false; win=false
-          if [ "$IS_RELEASE" = "true" ]; then
-            [ "$RUNNER_OS" = "macOS" ] && [ "$HAS_MAC_CERT" = "true" ] && mac=true
-            [ "$mac" = "true" ] && [ "$HAS_MAC_NOTARY" = "true" ] && notary=true
-            [ "$RUNNER_OS" = "Windows" ] && [ "$HAS_WIN" = "true" ] && win=true
-          fi
-          { echo "mac=$mac"; echo "notary=$notary"; echo "win=$win"; } >> "$GITHUB_OUTPUT"
-          echo "firma macOS: $mac · notarizzazione: $notary · firma Windows: $win"
       - name: Librerie Qt per il selftest (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
-      - name: Certificato Developer ID in un portachiavi temporaneo (macOS)
-        if: steps.sig.outputs.mac == 'true'
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        run: |
-          keychain="$RUNNER_TEMP/rsyncdl-signing.keychain-db"
-          kc_pass="$(openssl rand -hex 24)"
-          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$kc_pass" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$kc_pass" "$keychain"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          rm -f "$RUNNER_TEMP/cert.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain" >/dev/null
-          # shellcheck disable=SC2046
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          identity="$MACOS_SIGN_IDENTITY"
-          if [ -z "$identity" ]; then
-            identity="$(security find-identity -v -p codesigning "$keychain" \
-              | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
-          fi
-          [ -n "$identity" ] || { echo "Nessuna identità «Developer ID Application» nel certificato"; exit 1; }
-          echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-          echo "RSYNCDL_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - name: Build (Linux/macOS)
         if: runner.os != 'Windows'
         run: ./build.sh
@@ -146,64 +89,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\build.ps1
-      - name: Notarizzazione Apple (macOS)
-        if: steps.sig.outputs.notary == 'true'
-        env:
-          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
-        run: |
-          export MACOS_NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8"
-          printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$MACOS_NOTARY_KEY"
-          trap 'rm -f "$MACOS_NOTARY_KEY"' EXIT
-          for dmg in dist/*.dmg; do packaging/notarize_macos.sh "$dmg"; done
-      - name: Rimuovi il portachiavi temporaneo (macOS)
-        if: always() && steps.sig.outputs.mac == 'true'
-        run: |
-          if [ -n "${RSYNCDL_KEYCHAIN:-}" ]; then security delete-keychain "$RSYNCDL_KEYCHAIN" || true; fi
-      - uses: actions/setup-java@v4
-        if: steps.sig.outputs.win == 'true'
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: Firma Authenticode con jsign (Windows)
-        if: steps.sig.outputs.win == 'true'
-        shell: pwsh
-        env:
-          WINDOWS_SIGN_STORETYPE: ${{ secrets.WINDOWS_SIGN_STORETYPE }}
-          WINDOWS_SIGN_KEYSTORE: ${{ secrets.WINDOWS_SIGN_KEYSTORE }}
-          WINDOWS_SIGN_KEYSTORE_B64: ${{ secrets.WINDOWS_SIGN_KEYSTORE_BASE64 }}
-          WINDOWS_SIGN_STOREPASS: ${{ secrets.WINDOWS_SIGN_STOREPASS }}
-          WINDOWS_SIGN_ALIAS: ${{ secrets.WINDOWS_SIGN_ALIAS }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $jar = Join-Path $env:RUNNER_TEMP 'jsign-7.6.jar'
-          Invoke-WebRequest -Uri 'https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar' -OutFile $jar
-          $expected = '6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5'
-          if ((Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash -ne $expected) { throw 'SHA256 di jsign non corrisponde' }
-          $env:JSIGN_JAR = $jar
-          $folder = Get-ChildItem -Directory -Path dist -Filter 'RsyncDownloader-*-windows-*' | Select-Object -First 1
-          if (-not $folder) { throw 'cartella di build non trovata' }
-          python packaging/sign_windows.py $folder.FullName
-          if ($LASTEXITCODE -ne 0) { throw "firma non riuscita ($LASTEXITCODE)" }
-          foreach ($exe in Get-ChildItem -Path $folder.FullName -Recurse -Filter '*.exe' | Where-Object { $_.Name -in 'RsyncDownloader.exe', 'rsyncdl.exe' }) {
-            $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName
-            Write-Host "$($exe.Name): $($sig.Status) · $($sig.SignerCertificate.Subject) · marca temporale: $($null -ne $sig.TimeStamperCertificate)"
-            if ($sig.Status -ne 'Valid') { throw "firma non valida: $($exe.Name) ($($sig.StatusMessage))" }
-          }
-          & (Join-Path $folder.FullName 'rsyncdl\rsyncdl.exe') --version
-          if ($LASTEXITCODE -ne 0) { throw 'la CLI firmata non parte' }
-      - name: Attestazione di provenienza (Sigstore)
-        if: env.IS_RELEASE == 'true'
-        uses: actions/attest-build-provenance@v3
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: RsyncDownloader-${{ matrix.name }}
@@ -236,14 +121,7 @@ jobs:
           case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "Tag non valido: $TAG"; exit 1 ;; esac
           echo "TAG=$TAG" >> "$GITHUB_ENV"
       - name: Note di rilascio (verifica anche che il tag coincida con la versione)
-        env:
-          SIGNED_MACOS: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_NOTARY_KEY_BASE64 != '' }}
-          SIGNED_WINDOWS: ${{ secrets.WINDOWS_SIGN_STORETYPE != '' }}
-        run: |
-          flags=()
-          [ "$SIGNED_MACOS" = "true" ] && flags+=(--signed-macos)
-          [ "$SIGNED_WINDOWS" = "true" ] && flags+=(--signed-windows)
-          python3 packaging/release_notes.py "$TAG" "${flags[@]}" > notes.md
+        run: python3 packaging/release_notes.py "$TAG" > notes.md
       - name: Crea la release
         env:
           GH_TOKEN: ${{ github.token }}

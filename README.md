@@ -29,7 +29,6 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 - [Accessibilità](#accessibilità)
 - [Lingua e temi](#lingua-e-temi)
 - [Creare gli eseguibili](#creare-gli-eseguibili)
-- [Firma digitale degli eseguibili](#firma-digitale-degli-eseguibili)
 - [Risoluzione dei problemi](#risoluzione-dei-problemi)
 - [Sviluppo](#sviluppo)
 - [Fonti](#fonti)
@@ -158,13 +157,7 @@ Nella pagina [Releases](https://github.com/KonjikiNoYami1991/RsyncDownloader/rel
 
 Ognuno ha il suo checksum SHA256. rsync va installato a parte, come sopra.
 
-Ogni archivio ha anche un'**attestazione di provenienza** firmata con Sigstore: prova che il file è stato costruito da questo repository con GitHub Actions e non è stato modificato. Per verificarla serve la [GitHub CLI](https://cli.github.com/):
-
-```bash
-gh attestation verify RsyncDownloader-1.5.0-windows-x64.zip -R KonjikiNoYami1991/RsyncDownloader
-```
-
-Le note di ogni release dicono se gli eseguibili macOS e Windows sono firmati (vedi [Firma digitale](#firma-digitale-degli-eseguibili)). Se non lo sono:
+Gli eseguibili non sono firmati:
 - su **macOS**, se compare «danneggiato», esegui `xattr -dr com.apple.quarantine /Applications/RsyncDownloader.app`;
 - su **Windows**, SmartScreen chiede conferma: «Ulteriori informazioni» → «Esegui comunque».
 
@@ -440,51 +433,8 @@ Progettata seguendo le WCAG 2.1/2.2 livello AA.
 - Senza opzioni installa le versioni esatte di `requirements.lock`, quindi la build è riproducibile.
 - Con `--update` / `-Update` aggiorna le dipendenze. Se la build o il selftest falliscono, il lock precedente viene ripristinato.
 - Ogni eseguibile viene provato con `--selftest` prima di creare l'archivio.
-- La build usa PyInstaller in modalità `--onedir` senza UPX, quindi viene segnalata meno spesso dagli antivirus. La soluzione definitiva è la [firma digitale](#firma-digitale-degli-eseguibili).
+- La build usa PyInstaller in modalità `--onedir` senza UPX, quindi viene segnalata meno spesso dagli antivirus. La soluzione definitiva è la firma digitale.
 - rsync **non** è incluso: si usa quello del sistema.
-
-## Firma digitale degli eseguibili
-
-Il workflow di release firma gli eseguibili **solo se trova i segreti** del repository (Settings → Secrets and variables → Actions). Senza segreti quei passi vengono saltati e la build resta uguale, non firmata. La firma avviene solo per le release (tag `vX.Y.Z` o avvio manuale con il campo «tag»).
-
-| Cosa | Sempre attivo? | Cosa serve |
-|---|---|---|
-| Attestazione di provenienza Sigstore (tutti gli archivi) | sì | niente: è gratuita per i repository pubblici |
-| macOS: firma Developer ID + hardened runtime | con i segreti | iscrizione all'Apple Developer Program (99 USD/anno) |
-| macOS: notarizzazione Apple del `.dmg` | con i segreti | una chiave API di App Store Connect |
-| Windows: firma Authenticode | con i segreti | un certificato di firma del codice (servizio cloud o token) |
-
-**macOS** — segreti:
-
-| Segreto | Contenuto |
-|---|---|
-| `MACOS_CERT_P12_BASE64` | il certificato «Developer ID Application» esportato in `.p12`, in base64 (`base64 -i cert.p12`) |
-| `MACOS_CERT_PASSWORD` | la password del `.p12` |
-| `MACOS_SIGN_IDENTITY` | facoltativo: il nome dell'identità, es. `Developer ID Application: Nome (TEAMID)`; se manca viene letto dal certificato |
-| `MACOS_NOTARY_KEY_BASE64` | la chiave API `AuthKey_XXXXXX.p8` di App Store Connect, in base64 |
-| `MACOS_NOTARY_KEY_ID` | l'ID della chiave |
-| `MACOS_NOTARY_ISSUER` | l'Issuer ID del team |
-
-Il certificato viene importato in un portachiavi temporaneo, cancellato a fine job. PyInstaller firma app e CLI con hardened runtime e marca temporale; le eccezioni necessarie a Python e Qt sono in `packaging/macos/entitlements.plist`. Poi `packaging/notarize_macos.sh` invia il `.dmg` ad Apple, attende l'esito e allega il ticket al `.dmg` e all'app (staple), così Gatekeeper la apre anche offline.
-
-In locale: `MACOS_SIGN_IDENTITY="Developer ID Application: …" ./build.sh`, poi `packaging/notarize_macos.sh dist/<nome>.dmg` con `MACOS_NOTARY_KEY` (percorso del `.p8`), `MACOS_NOTARY_KEY_ID` e `MACOS_NOTARY_ISSUER`.
-
-**Windows** — la firma usa [jsign](https://ebourg.github.io/jsign/), open source, che supporta quasi tutti i fornitori. Dal 2023 i certificati di firma del codice devono stare su hardware protetto (token o HSM cloud): un semplice `.pfx` vale solo per certificati di prova o interni. Segreti:
-
-| Segreto | Esempio con Azure Artifact Signing | Esempio con un `.pfx` |
-|---|---|---|
-| `WINDOWS_SIGN_STORETYPE` | `TRUSTEDSIGNING` | `PKCS12` |
-| `WINDOWS_SIGN_KEYSTORE` | endpoint, es. `weu.codesigning.azure.net` | — |
-| `WINDOWS_SIGN_KEYSTORE_BASE64` | — | il file `.pfx` in base64 |
-| `WINDOWS_SIGN_STOREPASS` | — (si usano i tre segreti `AZURE_*`) | la password del `.pfx` |
-| `WINDOWS_SIGN_ALIAS` | `<account>/<profilo del certificato>` | l'alias nel `.pfx` |
-| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | l'app registrata con il ruolo «Code Signing Certificate Profile Signer» (il nome indicato da jsign) | — |
-
-Altri fornitori (SignPath, SSL.com eSigner, DigiCert KeyLocker, Certum, Azure Key Vault, …) si configurano allo stesso modo con lo `storetype` di jsign corrispondente. Il workflow scarica jsign 7.6 controllandone lo SHA256, firma `RsyncDownloader.exe` e `rsyncdl.exe` con marca temporale RFC 3161, verifica la firma con `Get-AuthenticodeSignature`, rigenera lo `.zip` e il suo `.sha256`. La password non compare mai sulla riga di comando: jsign la legge dalla variabile d'ambiente.
-
-In locale, dopo `build.ps1`: imposta `JSIGN_JAR` e le variabili `WINDOWS_SIGN_*` e lancia `python packaging\sign_windows.py dist\RsyncDownloader-<ver>-windows-x64`.
-
-Note sui costi e sulla disponibilità (dicembre 2026): Azure Artifact Signing costa da 9,99 USD/mese, ma per i singoli sviluppatori è disponibile solo negli Stati Uniti e in Canada (le organizzazioni anche nell'UE e nel Regno Unito). In alternativa ci sono certificati OV su token o cloud di altri fornitori, oppure, per i progetti open source con licenza approvata da OSI, [SignPath Foundation](https://signpath.org/): è gratuito, ma serve un'approvazione e il certificato è intestato alla fondazione, non al progetto.
 
 ## Risoluzione dei problemi
 
@@ -545,4 +495,3 @@ python3 -m venv .venv
 - [cwRsync](https://www.itefix.net/cwrsync/) e [MSYS2 — percorsi del filesystem](https://www.msys2.org/docs/filesystem-paths/)
 - [Qt ≥ 6.5 richiede libxcb-cursor0 (forum Qt)](https://forum.qt.io/topic/163623/library-problem-libxcb-cursor0-libxcb-cursor-dev/5)
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/): linee guida di accessibilità
-- Firma: [GitHub — artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), [jsign](https://ebourg.github.io/jsign/), [Microsoft — opzioni di firma del codice](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options), [Apple — notarizzazione](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) e [hardened runtime](https://developer.apple.com/documentation/security/hardened-runtime), [GitHub — certificato Apple sui runner macOS](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)

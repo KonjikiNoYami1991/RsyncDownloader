@@ -25,14 +25,6 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
-1.5.0 - 2026-12-03
-    Aggiunto: firma digitale degli eseguibili nel workflow di release, attiva quando ci sono i
-    segreti: macOS con Developer ID, hardened runtime e notarizzazione Apple (build.sh con
-    MACOS_SIGN_IDENTITY, packaging/notarize_macos.sh); Windows con firma Authenticode tramite
-    jsign (Azure Artifact Signing, SignPath, eSigner, Certum, .pfx, …: packaging/sign_windows.py).
-    Aggiunto: attestazione di provenienza Sigstore per ogni archivio delle release
-    (gh attestation verify); le note di rilascio indicano cosa è firmato.
-
 1.4.1 - 2026-12-03
     Corretto: avanzamento con rsync 3.5.2 e successivi, che scrivono le unità nei valori
     (es. «782,448B», «113,295B/s»); a trasferimento riuscito l'avanzamento va sempre al 100%.
@@ -100,7 +92,7 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.5.0"
+__version__ = "1.4.1"
 __build_date__ = "2026-12-03"
 
 IS_WINDOWS = os.name == "nt"

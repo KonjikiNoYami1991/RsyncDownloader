@@ -29,7 +29,6 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 - [Accessibility](#accessibility)
 - [Language and themes](#language-and-themes)
 - [Building executables](#building-executables)
-- [Code signing](#code-signing)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Sources](#sources)
@@ -158,13 +157,7 @@ The [Releases](https://github.com/KonjikiNoYami1991/RsyncDownloader/releases) pa
 
 Each comes with its SHA256 checksum. rsync must be installed separately, as above.
 
-Every archive also has a **provenance attestation** signed with Sigstore. It proves the file was built from this repository by GitHub Actions and has not been modified. To check it you need the [GitHub CLI](https://cli.github.com/):
-
-```bash
-gh attestation verify RsyncDownloader-1.5.0-windows-x64.zip -R KonjikiNoYami1991/RsyncDownloader
-```
-
-Each release's notes say whether the macOS and Windows executables are signed (see [Code signing](#code-signing)). If they are not:
+The executables are not code-signed:
 - on **macOS**, if you see «damaged», run `xattr -dr com.apple.quarantine /Applications/RsyncDownloader.app`;
 - on **Windows**, SmartScreen asks for confirmation: «More info» → «Run anyway».
 
@@ -440,51 +433,8 @@ Designed following WCAG 2.1/2.2 level AA.
 - With no options it installs the exact versions in `requirements.lock`, so the build is reproducible.
 - `--update` / `-Update` updates the dependencies. If the build or the selftest fails, the previous lock file is restored.
 - Each executable is tested with `--selftest` before the archive is created.
-- The build uses PyInstaller in `--onedir` mode without UPX, so antivirus tools flag it less often. Code signing is the real fix: see [Code signing](#code-signing).
+- The build uses PyInstaller in `--onedir` mode without UPX, so antivirus tools flag it less often. Code signing is the real fix.
 - rsync is **not** bundled: the system one is used.
-
-## Code signing
-
-The release workflow signs the executables **only if it finds the repository secrets** (Settings → Secrets and variables → Actions). Without them those steps are skipped and the build stays the same, unsigned. Signing happens only for releases (a `vX.Y.Z` tag, or a manual run with the «tag» field).
-
-| What | Always on? | What you need |
-|---|---|---|
-| Sigstore provenance attestation (all archives) | yes | nothing: free for public repositories |
-| macOS: Developer ID signature + hardened runtime | with secrets | Apple Developer Program membership (USD 99/year) |
-| macOS: Apple notarization of the `.dmg` | with secrets | an App Store Connect API key |
-| Windows: Authenticode signature | with secrets | a code signing certificate (cloud service or token) |
-
-**macOS** — secrets:
-
-| Secret | Content |
-|---|---|
-| `MACOS_CERT_P12_BASE64` | the «Developer ID Application» certificate exported as `.p12`, base64-encoded (`base64 -i cert.p12`) |
-| `MACOS_CERT_PASSWORD` | the `.p12` password |
-| `MACOS_SIGN_IDENTITY` | optional: the identity name, e.g. `Developer ID Application: Name (TEAMID)`; read from the certificate if missing |
-| `MACOS_NOTARY_KEY_BASE64` | the App Store Connect API key `AuthKey_XXXXXX.p8`, base64-encoded |
-| `MACOS_NOTARY_KEY_ID` | the key ID |
-| `MACOS_NOTARY_ISSUER` | the team's Issuer ID |
-
-The certificate is imported into a temporary keychain that is deleted at the end of the job. PyInstaller signs the app and the CLI with hardened runtime and a timestamp; the exceptions Python and Qt need are in `packaging/macos/entitlements.plist`. Then `packaging/notarize_macos.sh` submits the `.dmg` to Apple, waits for the result and staples the ticket to the `.dmg` and to the app, so Gatekeeper opens it offline too.
-
-Locally: `MACOS_SIGN_IDENTITY="Developer ID Application: …" ./build.sh`, then `packaging/notarize_macos.sh dist/<name>.dmg` with `MACOS_NOTARY_KEY` (path to the `.p8`), `MACOS_NOTARY_KEY_ID` and `MACOS_NOTARY_ISSUER`.
-
-**Windows** — signing uses [jsign](https://ebourg.github.io/jsign/), an open source tool that supports almost every provider. Since 2023 code signing keys must live on protected hardware (a token or a cloud HSM), so a plain `.pfx` only works for test or internal certificates. Secrets:
-
-| Secret | Example with Azure Artifact Signing | Example with a `.pfx` |
-|---|---|---|
-| `WINDOWS_SIGN_STORETYPE` | `TRUSTEDSIGNING` | `PKCS12` |
-| `WINDOWS_SIGN_KEYSTORE` | endpoint, e.g. `weu.codesigning.azure.net` | — |
-| `WINDOWS_SIGN_KEYSTORE_BASE64` | — | the `.pfx` file, base64-encoded |
-| `WINDOWS_SIGN_STOREPASS` | — (the three `AZURE_*` secrets are used) | the `.pfx` password |
-| `WINDOWS_SIGN_ALIAS` | `<account>/<certificate profile>` | the alias in the `.pfx` |
-| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | the registered app with the «Code Signing Certificate Profile Signer» role (the name jsign gives) | — |
-
-Other providers (SignPath, SSL.com eSigner, DigiCert KeyLocker, Certum, Azure Key Vault, …) are set up the same way with the matching jsign `storetype`. The workflow downloads jsign 7.6 and checks its SHA256, signs `RsyncDownloader.exe` and `rsyncdl.exe` with an RFC 3161 timestamp, checks the signature with `Get-AuthenticodeSignature`, and rebuilds the `.zip` and its `.sha256`. The password never appears on a command line: jsign reads it from the environment variable.
-
-Locally, after `build.ps1`: set `JSIGN_JAR` and the `WINDOWS_SIGN_*` variables and run `python packaging\sign_windows.py dist\RsyncDownloader-<ver>-windows-x64`.
-
-Cost and availability (December 2026): Azure Artifact Signing starts at USD 9.99/month, but for individual developers it is only available in the United States and Canada (organizations also in the EU and the UK). Alternatives are OV certificates on a token or in the cloud from other providers, or, for open source projects with an OSI-approved license, [SignPath Foundation](https://signpath.org/): it is free, but needs approval and the certificate is issued in the foundation's name, not the project's.
 
 ## Troubleshooting
 
@@ -545,4 +495,3 @@ python3 -m venv .venv
 - [cwRsync](https://www.itefix.net/cwrsync/) and [MSYS2 — filesystem paths](https://www.msys2.org/docs/filesystem-paths/)
 - [Qt ≥ 6.5 needs libxcb-cursor0 (Qt forum)](https://forum.qt.io/topic/163623/library-problem-libxcb-cursor0-libxcb-cursor-dev/5)
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/): accessibility guidelines
-- Signing: [GitHub — artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), [jsign](https://ebourg.github.io/jsign/), [Microsoft — code signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options), [Apple — notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and [hardened runtime](https://developer.apple.com/documentation/security/hardened-runtime), [GitHub — Apple certificate on macOS runners](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)
