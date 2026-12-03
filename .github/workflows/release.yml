@@ -4,6 +4,8 @@
 #   le piattaforme; gli archivi restano come artefatti dell'esecuzione (14 giorni).
 # - push di un tag vX.Y.Z (uguale a __version__ in rsyncdl/core.py): come sopra, poi crea la
 #   GitHub Release con archivi, .dmg, checksum SHA256 e note ricavate dal changelog.
+# - avvio manuale (Actions → Build e release → Run workflow) con il campo «tag» compilato, es. v1.4.1:
+#   come sopra, ma il tag viene creato da GitHub Actions sul commit costruito e provato.
 name: Build e release
 
 on:
@@ -12,6 +14,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da pubblicare (es. v1.4.1); vuoto = solo test e build"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -95,7 +102,7 @@ jobs:
 
   release:
     name: GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -106,12 +113,25 @@ jobs:
         with:
           path: release-files
           merge-multiple: true
+      - name: Tag da pubblicare
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then TAG="$INPUT_TAG"; else TAG="$GITHUB_REF_NAME"; fi
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "Tag non valido: $TAG"; exit 1 ;; esac
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
       - name: Note di rilascio (verifica anche che il tag coincida con la versione)
-        run: python3 packaging/release_notes.py "${GITHUB_REF_NAME}" > notes.md
+        run: python3 packaging/release_notes.py "$TAG" > notes.md
       - name: Crea la release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la release-files
-          gh release create "${GITHUB_REF_NAME}" release-files/* \
-            --title "RsyncDownloader ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # il tag non esiste ancora: lo crea GitHub sul commit appena costruito e provato
+            gh release create "$TAG" release-files/* --target "$GITHUB_SHA" \
+              --title "RsyncDownloader ${TAG#v}" --notes-file notes.md
+          else
+            gh release create "$TAG" release-files/* \
+              --title "RsyncDownloader ${TAG#v}" --notes-file notes.md --verify-tag
+          fi
