@@ -515,3 +515,24 @@ def test_rescue_partials(tmp_path):
 def test_progress_speed_in_bytes_is_readable():
     p = core.parse_progress("    107,479,040  14%  4380444B/s    0:02:22")
     assert p is not None and p.speed == "4.18 MiB/s"
+
+
+def test_rescue_partials_only_own_and_free_files(tmp_path):
+    for d in ("A", "B"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / f".{d}.bin.j7JSje").write_bytes(b"x")
+    (tmp_path / ".solo.iso.Kq2LmN").write_bytes(b"x")
+    (tmp_path / ".altro.iso.Kq2LmN").write_bytes(b"x")
+    since = time.time() - 60
+    # il lavoro che scarica A e il file «solo.iso» non tocca B né altri file singoli
+    assert core.rescue_partials(str(tmp_path), since, names=["A", "solo.iso"], wait=0) == 2
+    assert (tmp_path / "A" / ".rsync-partial" / "A.bin").exists()
+    assert (tmp_path / ".rsync-partial" / "solo.iso").exists()
+    assert (tmp_path / "B" / ".B.bin.j7JSje").exists() and (tmp_path / ".altro.iso.Kq2LmN").exists()
+    # un file ancora aperto da un altro processo resta dov'è; liberato entro l'attesa, viene spostato
+    assert core.rescue_partials(str(tmp_path), since, names=["B"], wait=0, in_use=lambda p: True) == 0
+    assert (tmp_path / "B" / ".B.bin.j7JSje").exists()
+    calls = []
+    assert core.rescue_partials(str(tmp_path), since, names=["B"], wait=2,
+                                in_use=lambda p: calls.append(p) or len(calls) < 2) == 1
+    assert (tmp_path / "B" / ".rsync-partial" / "B.bin").exists()

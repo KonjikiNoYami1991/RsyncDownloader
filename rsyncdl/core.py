@@ -1531,6 +1531,7 @@ def _terminate_windows(proc: subprocess.Popen, kill_tool: str = "") -> None:
             subprocess.run([kill_tool, "-W", "-TERM", str(proc.pid)], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=flags)
             proc.wait(timeout=6)
+            time.sleep(1.5)  # il figlio che scrive i file sta mettendo da parte il parziale: gli si dà un attimo
         except (OSError, subprocess.SubprocessError):
             pass
     if proc.poll() is None:
@@ -1607,32 +1608,93 @@ def _win_job_close(job) -> None:
 _RSYNC_TEMP_RE = re.compile(r"^\.(.+)\.[A-Za-z0-9]{6}$")
 
 
-def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-partial") -> int:
+def _file_in_use(path: str) -> bool:
+    """True se un altro processo ha il file aperto (solo Windows: apertura esclusiva di prova)."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        # GENERIC_READ, nessuna condivisione, OPEN_EXISTING
+        handle = k32.CreateFileW(path, 0x80000000, 0, None, 3, 0x80, None)
+        if handle is None or handle == wintypes.HANDLE(-1).value:
+            return ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+        k32.CloseHandle(handle)
+        return False
+    except (OSError, AttributeError, ValueError, TypeError):
+        return True  # nel dubbio non si tocca
+
+
+def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-partial",
+                    names: Sequence[str] | None = None, wait: float = 3.0,
+                    in_use: Callable[[str], bool] = _file_in_use) -> int:
     """Sposta in --partial-dir i file temporanei lasciati da un rsync chiuso di forza (Windows).
 
     rsync scrive ogni file come «.nome.XXXXXX» e, se viene fermato con un segnale, lo sposta in
-    --partial-dir per riprenderlo. Chiuso di forza non fa in tempo: lo si fa qui, solo per i file
-    temporanei modificati dopo ``since`` (l'avvio di questo trasferimento). Ritorna quanti ne ha spostati.
+    --partial-dir per riprenderlo. Chiuso di forza non fa in tempo: lo si fa qui. Per non toccare
+    i file di altri trasferimenti nella stessa destinazione si guardano solo:
+
+    * gli elementi ``names`` di dest_dir (le sorgenti di questo trasferimento; None = tutto);
+    * i temporanei modificati dopo ``since`` (l'avvio di questo trasferimento);
+    * i file che nessun processo ha aperto: quelli in uso si riprovano per ``wait`` secondi (il
+      processo appena fermato può metterci un attimo a chiuderli) e poi si lasciano dove sono.
+
+    Ritorna quanti ne ha spostati.
     """
     if not partial_dir or os.path.isabs(partial_dir) or "/" in partial_dir or "\\" in partial_dir:
         return 0
-    moved = 0
-    for root, dirs, files in os.walk(dest_dir):
-        if partial_dir in dirs:
-            dirs.remove(partial_dir)
+    found: list[tuple[str, str, str]] = []  # (cartella, temporaneo, nome finale)
+
+    def look(root: str, files: Iterable[str], only: set[str] | None = None) -> None:
         for name in files:
             m = _RSYNC_TEMP_RE.match(name)
-            if not m:
-                continue
+            if m and (only is None or m.group(1) in only):
+                found.append((root, name, m.group(1)))
+
+    def walk(top: str) -> None:
+        for root, dirs, files in os.walk(top):
+            if partial_dir in dirs:
+                dirs.remove(partial_dir)
+            look(root, files)
+
+    try:
+        if names is None:
+            walk(dest_dir)
+        else:
+            wanted = {n for n in names if n}
+            look(dest_dir, os.listdir(dest_dir), wanted)  # sorgenti che sono file singoli
+            for n in sorted(wanted):
+                if os.path.isdir(os.path.join(dest_dir, n)):
+                    walk(os.path.join(dest_dir, n))
+    except OSError:
+        return 0
+    moved = 0
+    deadline = time.monotonic() + max(0.0, wait)
+    while found:
+        busy = []
+        for root, name, final in found:
             tmp = os.path.join(root, name)
             try:
                 if os.path.getmtime(tmp) < since - 2 or os.path.getsize(tmp) == 0:
                     continue
+                if in_use(tmp):
+                    busy.append((root, name, final))
+                    continue
                 os.makedirs(os.path.join(root, partial_dir), exist_ok=True)
-                os.replace(tmp, os.path.join(root, partial_dir, m.group(1)))
+                os.replace(tmp, os.path.join(root, partial_dir, final))
                 moved += 1
             except OSError:
                 continue
+        found = busy
+        if not found or time.monotonic() >= deadline:
+            break
+        time.sleep(0.3)
     return moved
 
 
@@ -1974,7 +2036,8 @@ class TransferJob:
             proc._rsdl_job = None  # type: ignore[attr-defined]
         if IS_WINDOWS and self._stop.is_set() and self.engine == "rsync" and os.path.isdir(self.dest_dir):
             # fermato di forza: i file a metà restano come temporanei, si mettono dove rsync li riprende
-            rescue_partials(self.dest_dir, started, self._partial_dir)
+            names = None if self.contents else [posixpath.basename(x.rstrip("/")) for x in self.sources]
+            rescue_partials(self.dest_dir, started, self._partial_dir, names)
         on_progress(self)
         return rc
 
