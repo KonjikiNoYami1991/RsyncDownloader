@@ -2780,6 +2780,7 @@ class MainWindow(QMainWindow):
         ctx = self.ctx
         assert ctx is not None
         opts = self.effective_options()
+        dest = os.path.normpath(dest)  # su Windows niente barre miste (C:/a\\b) nei messaggi e nella coda
         for p, is_dir, size in items:
             if is_dir and opts.split_dirs and opts.parallel > 1:
                 self.log(_("Divido {path} in sottocartelle…", path=p))

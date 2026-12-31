@@ -62,7 +62,7 @@ def test_parse_progress():
     assert parse_progress("sent 1,234 bytes  received 5 bytes") is None
     # rsync 3.5.2: unità esplicite (NEWS, «Human-readable output ...»)
     p = parse_progress("    782,448B 100%  113,295B/s    0:00:00 (xfr#1, to-chk=0/2)")
-    assert p and p.bytes_done == 782448 and p.percent == 100 and p.speed == "113,295B/s" and p.total_files == 2
+    assert p and p.bytes_done == 782448 and p.percent == 100 and p.speed == "110.64 KiB/s" and p.total_files == 2
     p = parse_progress("     46.7Mi  37%   48.8MiB/s    0:00:01")
     assert p and p.percent == 37 and 46 * 1024 ** 2 < p.bytes_done < 47 * 1024 ** 2
     p = parse_progress("  1,000B   1%  10B/s  ??:??:??")
@@ -494,3 +494,24 @@ def test_askpass_program_compiled_layout(tmp_path, monkeypatch):
         f.write_text("x")
     monkeypatch.setattr(core.sys, "executable", str(gui))
     assert core.askpass_program() == str(cli.resolve())
+
+
+def test_rescue_partials(tmp_path):
+    sub = tmp_path / "Foto"
+    sub.mkdir()
+    (sub / ".grosso.bin.Ab3xZ9").write_bytes(b"x" * 10)      # temporaneo di rsync di questo trasferimento
+    (sub / ".vecchio.bin.Qw12Er").write_bytes(b"y")          # temporaneo di un'altra volta: non si tocca
+    old = time.time() - 3600
+    os.utime(sub / ".vecchio.bin.Qw12Er", (old, old))
+    (sub / ".nascosto").write_text("z")                      # file dell'utente
+    (sub / "normale.txt").write_text("z")
+    assert core.rescue_partials(str(tmp_path), time.time() - 60) == 1
+    assert (sub / ".rsync-partial" / "grosso.bin").read_bytes() == b"x" * 10
+    assert (sub / ".vecchio.bin.Qw12Er").exists() and (sub / ".nascosto").exists()
+    assert core.rescue_partials(str(tmp_path), time.time() - 60) == 0
+    assert core.rescue_partials(str(tmp_path), 0, "/assoluto") == 0
+
+
+def test_progress_speed_in_bytes_is_readable():
+    p = core.parse_progress("    107,479,040  14%  4380444B/s    0:02:22")
+    assert p is not None and p.speed == "4.18 MiB/s"

@@ -38,6 +38,9 @@ Changelog
     Corretto: su Windows con cwRsync e MSYS2 la chiave del server viene salvata in
     %USERPROFILE%/.ssh/known_hosts (prima poteva non essere salvata affatto) e le chiavi
     personali di quella cartella vengono trovate da sole.
+    Corretto: su Windows Pausa, Annulla e la chiusura del programma fermano davvero rsync (prima un
+    processo figlio continuava a scaricare) e il file a metà viene messo da parte per la ripresa.
+    Corretto: su Windows «rsyncdl» non va più in errore quando l'output è rediretto su file o pipe.
     Aggiunto: campo della password accanto all'indirizzo, per chi non usa le chiavi SSH; su Windows
     la password funziona anche con cwRsync e MSYS2 (ssh la chiede all'eseguibile «rsyncdl»).
     Aggiunto: con la regolazione automatica, le cartelle da 1 GiB in su si dividono da sole in pochi
@@ -1492,6 +1495,12 @@ def parse_progress(line: str) -> Progress | None:
             done = 0
     else:
         done = int(b.replace(",", "").replace(".", ""))
+    raw = re.fullmatch(r"([\d.,]+)B/s", speed)
+    if raw:  # alcuni rsync con --no-h danno la velocità in byte: 4380444B/s
+        try:
+            speed = human_size(int(raw.group(1).replace(",", "").replace(".", ""))) + "/s"
+        except ValueError:
+            pass
     return Progress(
         bytes_done=done, percent=int(pct), speed=speed, eta="" if "?" in eta else eta,
         files_done=int(xfr or 0), to_check=int(chk or 0), total_files=int(tot or 0),
@@ -1508,12 +1517,131 @@ class JobResult:
     log_path: str = ""
 
 
-def _terminate(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
+def _terminate_windows(proc: subprocess.Popen, kill_tool: str = "") -> None:
+    """Ferma rsync su Windows insieme ai suoi figli.
+
+    proc.terminate() chiude un solo processo: il secondo rsync (quello che scrive i file) e ssh
+    continuerebbero a scaricare. Prima si prova con il «kill» di cwRsync/MSYS2, che consegna un vero
+    SIGTERM (rsync mette da parte il file parziale da solo); se non c'è o non basta, si chiude
+    l'intero albero di processi con taskkill.
+    """
+    flags = _popen_flags()
+    if kill_tool and os.path.isfile(kill_tool):
+        try:
+            subprocess.run([kill_tool, "-W", "-TERM", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=flags)
+            proc.wait(timeout=6)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if proc.poll() is None:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, creationflags=flags)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # un figlio può sopravvivere al processo principale: il «job» di Windows li chiude tutti
+    _win_job_close(getattr(proc, "_rsdl_job", None))
+    proc._rsdl_job = None  # type: ignore[attr-defined]
+
+
+def _win_job_attach(proc: subprocess.Popen) -> None:
+    """Mette il processo in un «job object» di Windows: i figli che crea ci finiscono dentro anche
+    loro, così si possono chiudere tutti insieme, e muoiono se questo programma esce."""
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rt", "wt", "ot")]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [("Basic", _Basic), ("Io", _IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        info = _Extended()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))  # 9 = ExtendedLimitInformation
+        if k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):  # type: ignore[attr-defined]
+            proc._rsdl_job = job  # type: ignore[attr-defined]
+        else:
+            k32.CloseHandle(wintypes.HANDLE(job))
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
+
+
+def _win_job_close(job) -> None:
+    """Chiude tutti i processi del job e ne rilascia l'handle."""
+    if not job:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.TerminateJobObject(job, 1)
+        k32.CloseHandle(job)
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
+
+
+_RSYNC_TEMP_RE = re.compile(r"^\.(.+)\.[A-Za-z0-9]{6}$")
+
+
+def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-partial") -> int:
+    """Sposta in --partial-dir i file temporanei lasciati da un rsync chiuso di forza (Windows).
+
+    rsync scrive ogni file come «.nome.XXXXXX» e, se viene fermato con un segnale, lo sposta in
+    --partial-dir per riprenderlo. Chiuso di forza non fa in tempo: lo si fa qui, solo per i file
+    temporanei modificati dopo ``since`` (l'avvio di questo trasferimento). Ritorna quanti ne ha spostati.
+    """
+    if not partial_dir or os.path.isabs(partial_dir) or "/" in partial_dir or "\\" in partial_dir:
+        return 0
+    moved = 0
+    for root, dirs, files in os.walk(dest_dir):
+        if partial_dir in dirs:
+            dirs.remove(partial_dir)
+        for name in files:
+            m = _RSYNC_TEMP_RE.match(name)
+            if not m:
+                continue
+            tmp = os.path.join(root, name)
+            try:
+                if os.path.getmtime(tmp) < since - 2 or os.path.getsize(tmp) == 0:
+                    continue
+                os.makedirs(os.path.join(root, partial_dir), exist_ok=True)
+                os.replace(tmp, os.path.join(root, partial_dir, m.group(1)))
+                moved += 1
+            except OSError:
+                continue
+    return moved
+
+
+def _terminate(proc: subprocess.Popen, kill_tool: str = "") -> None:
+    if proc.poll() is not None and not IS_WINDOWS:
         return
     try:
         if IS_WINDOWS:
-            proc.terminate()
+            _terminate_windows(proc, kill_tool)
         else:
             proc.send_signal(signal.SIGTERM)  # rsync salva il parziale in --partial-dir
         proc.wait(timeout=15)
@@ -1640,6 +1768,8 @@ class TransferJob:
     """
 
     engine = "rsync"
+    _kill_tool = ""                 # «kill» di cwRsync/MSYS2, per fermare rsync con un vero segnale
+    _partial_dir = ".rsync-partial"
     _ids = 0
     _ids_lock = threading.Lock()
 
@@ -1781,7 +1911,7 @@ class TransferJob:
         self._stop.set()
         proc = self._proc
         if proc is not None:
-            threading.Thread(target=_terminate, args=(proc,), daemon=True).start()
+            threading.Thread(target=_terminate, args=(proc, self._kill_tool), daemon=True).start()
         threading.Thread(target=self._on_stop, daemon=True).start()
 
     def reset_for_resume(self) -> None:
@@ -1802,6 +1932,8 @@ class TransferJob:
         except (FileNotFoundError, PermissionError):
             raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
         proc = self._proc
+        _win_job_attach(proc)
+        started = time.time()
         assert proc.stdout is not None
         buf = b""
         last_emit = 0.0
@@ -1837,6 +1969,12 @@ class TransferJob:
             handle(_decode(buf).rstrip())
         rc = proc.wait()
         self._proc = None
+        if IS_WINDOWS and not self._stop.is_set():
+            _win_job_close(getattr(proc, "_rsdl_job", None))  # finito da solo: si rilascia l'handle
+            proc._rsdl_job = None  # type: ignore[attr-defined]
+        if IS_WINDOWS and self._stop.is_set() and self.engine == "rsync" and os.path.isdir(self.dest_dir):
+            # fermato di forza: i file a metà restano come temporanei, si mettono dove rsync li riprende
+            rescue_partials(self.dest_dir, started, self._partial_dir)
         on_progress(self)
         return rc
 
@@ -1851,6 +1989,9 @@ class TransferJob:
         log_fh = open(log_file, "a", encoding="utf-8") if self.writes_own_log else None
         attempts = 0
         retried_once = False
+        self._partial_dir = opts.partial_dir
+        if IS_WINDOWS and ctx.backend.kind in ("cwrsync", "msys2"):
+            self._kill_tool = str(Path(ctx.backend.rsync_argv[0]).parent / "kill.exe")
         wait = opts.retry_wait
         rc = -1
         try:
@@ -2005,7 +2146,7 @@ def save_queue(jobs: Iterable[TransferJob]) -> None:
             continue
         rows.append({"sources": j.sources, "dest_dir": j.dest_dir, "label": j.label, "contents": j.contents,
                      "extra_filters": j.extra_filters, "size_hint": j.size_hint, "src_is_dir": j.src_is_dir,
-                     "site": j.site})
+                     "site": j.site, "percent": j.progress.percent})
     path = queue_path()
     text = json.dumps({"version": 1, "jobs": rows}, indent=1, ensure_ascii=False)
     try:
@@ -2038,6 +2179,10 @@ def load_queue() -> list[TransferJob]:
         except (KeyError, TypeError, ValueError, RsyncDlError):
             continue
         j.site = str(r.get("site", ""))
+        try:
+            j.progress.percent = max(0, min(100, int(r.get("percent", 0))))
+        except (TypeError, ValueError):
+            pass
         j.status = "paused"
         jobs.append(j)
     return jobs
