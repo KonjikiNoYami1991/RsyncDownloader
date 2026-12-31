@@ -361,7 +361,8 @@ def askpass_program() -> str | None:
     """
     exe = Path(sys.executable).resolve()
     names = ("rsyncdl.exe", "rsyncdl") if IS_WINDOWS else ("rsyncdl",)
-    for folder in (exe.parent, exe.parent / "Scripts", exe.parent / "bin"):
+    # versione compilata a cartelle: <dist>/RsyncDownloader/RsyncDownloader.exe e <dist>/rsyncdl/rsyncdl.exe
+    for folder in (exe.parent, exe.parent / "Scripts", exe.parent / "bin", exe.parent.parent / "rsyncdl"):
         for name in names:
             cand = folder / name
             if cand.is_file() and cand != exe:
@@ -671,7 +672,10 @@ def windows_home_ssh_opts(backend: Backend, has_identity: bool, home: str = "") 
         sshdir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return []
-    opts = ["-o", "UserKnownHostsFile=" + backend.local_path(str(sshdir / "known_hosts"))]
+    known = backend.local_path(str(sshdir / "known_hosts"))
+    if re.search(r"\s", known):
+        known = f'"{known}"'  # ssh separa più file con gli spazi: un percorso con spazi va tra virgolette
+    opts = ["-o", "UserKnownHostsFile=" + known]
     if not has_identity:
         for name in WINDOWS_DEFAULT_KEYS:
             if (sshdir / name).is_file():

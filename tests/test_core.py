@@ -472,7 +472,8 @@ def test_windows_home_ssh_opts(tmp_path):
     msys = core.Backend("msys2", ["rsync"], ["ssh"])
     opts = core.windows_home_ssh_opts(msys, False, str(home))
     assert (home / ".ssh").is_dir()  # senza la cartella ssh non salverebbe la chiave del server
-    assert opts == ["-o", "UserKnownHostsFile=" + msys.local_path(str(home / ".ssh" / "known_hosts"))]
+    assert opts == ["-o", 'UserKnownHostsFile="' + msys.local_path(str(home / ".ssh" / "known_hosts")) + '"']
+    assert core._rsh_quote(opts[1]).startswith("'UserKnownHostsFile=")  # passa intero anche da rsync -e
     (home / ".ssh" / "id_ed25519").write_text("k")
     (home / ".ssh" / "id_rsa").write_text("k")
     opts = core.windows_home_ssh_opts(msys, False, str(home))
@@ -482,3 +483,14 @@ def test_windows_home_ssh_opts(tmp_path):
     assert len(core.windows_home_ssh_opts(msys, True, str(home))) == 2
     assert core.windows_home_ssh_opts(core.Backend("native", ["rsync"], ["ssh"]), False, str(home)) == []
     assert core.windows_home_ssh_opts(core.Backend("wsl", ["rsync"], ["ssh"]), False, str(home)) == []
+
+
+def test_askpass_program_compiled_layout(tmp_path, monkeypatch):
+    # versione compilata: la GUI e «rsyncdl» stanno in due cartelle sorelle
+    gui = tmp_path / "RsyncDownloader" / "RsyncDownloader.exe"
+    cli = tmp_path / "rsyncdl" / ("rsyncdl.exe" if core.IS_WINDOWS else "rsyncdl")
+    for f in (gui, cli):
+        f.parent.mkdir()
+        f.write_text("x")
+    monkeypatch.setattr(core.sys, "executable", str(gui))
+    assert core.askpass_program() == str(cli.resolve())
