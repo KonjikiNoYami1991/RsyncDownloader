@@ -49,6 +49,12 @@ Changelog
     connessione il programma propone di riprenderli. I download restano legati al loro server.
     Modificato: Pausa, Riprendi e Annulla agiscono su tutta la coda se non c'è una selezione; a
     coda finita un pulsante apre la cartella di destinazione; testi dell'interfaccia semplificati.
+    Corretto: se la chiave del server cambia durante un trasferimento, l'errore lo dice; la coda
+    mostra tutte le colonne anche a finestra stretta.
+    Provato: su Linux (test automatici e un vero server SSH) e su Windows 11 con MSYS2 e cwRsync
+    (password anche dal programma compilato, chiave del server, pausa e ripresa, cartella oltre
+    1 GiB). Non provato: WSL, il programma compilato per Windows insieme a cwRsync, la versione
+    compilata per macOS oltre ai controlli automatici, un server raggiunto via Internet.
 
 1.4.1 - 2026-12-03
     Corretto: avanzamento con rsync 3.5.2 e successivi, che scrivono le unità nei valori
