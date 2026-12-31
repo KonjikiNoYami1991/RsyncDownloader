@@ -131,7 +131,19 @@ log "Creo l'archivio"
 tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
 if [[ "$OS" == "darwin" ]] && command -v hdiutil >/dev/null 2>&1; then
   log "Creo l'immagine disco .dmg"
-  hdiutil create -volname "RsyncDownloader $VERSION" -srcfolder "dist/$NAME" -ov -format UDZO "dist/$NAME.dmg" >/dev/null
+  # hdiutil a volte risponde «Resource busy» perché un servizio di macOS (Spotlight, XProtect) sta
+  # ancora leggendo il volume temporaneo: si riprova qualche volta prima di arrendersi
+  dmg_ok=0
+  for attempt in 1 2 3 4 5; do
+    if hdiutil create -volname "RsyncDownloader $VERSION" -srcfolder "dist/$NAME" -ov -format UDZO \
+        "dist/$NAME.dmg" >/dev/null; then
+      dmg_ok=1
+      break
+    fi
+    log "hdiutil non riuscito (tentativo $attempt di 5): riprovo tra poco"
+    sleep $((attempt * 5))
+  done
+  [[ $dmg_ok -eq 1 ]] || { log "Impossibile creare il .dmg"; exit 1; }
   (cd dist && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256")
 fi
 if command -v sha256sum >/dev/null; then
