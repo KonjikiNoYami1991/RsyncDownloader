@@ -115,7 +115,13 @@ def _nc_handler(store: _NcStore):
 
         def do_PUT(self):
             n = int(self.headers["Content-Length"])
-            store.files[self._p()] = self.rfile.read(n)
+            body = self.rfile.read(n)
+            if len(body) != n:
+                # il client ha chiuso prima di mandare il corpo (pausa tra intestazioni e dati): non si
+                # salva nulla, altrimenti il test dipenderebbe da quando questo thread arriva qui
+                self.close_connection = True
+                return
+            store.files[self._p()] = body
             self._reply(201)
 
         def do_DELETE(self):
