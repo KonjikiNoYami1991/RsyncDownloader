@@ -536,3 +536,21 @@ def test_rescue_partials_only_own_and_free_files(tmp_path):
     assert core.rescue_partials(str(tmp_path), since, names=["B"], wait=2,
                                 in_use=lambda p: calls.append(p) or len(calls) < 2) == 1
     assert (tmp_path / "B" / ".rsync-partial" / "B.bin").exists()
+
+
+def test_rescue_partials_only_current_file(tmp_path):
+    sub = tmp_path / "A"
+    sub.mkdir()
+    (sub / ".grosso.bin.Ab3xZ9").write_bytes(b"x")   # il file che si stava scaricando
+    (sub / ".dati.sqlite").write_bytes(b"y")          # file finito dell'utente, nome «da temporaneo»
+    since = time.time() - 60
+    assert core.rescue_partials(str(tmp_path), since, names=["A"], wait=0, current="A/grosso.bin") == 1
+    assert (sub / ".rsync-partial" / "grosso.bin").exists() and (sub / ".dati.sqlite").exists()
+    # file in corso sconosciuto: comportamento di prima
+    assert core.rescue_partials(str(tmp_path), since, names=["A"], wait=0) == 1
+
+
+def test_host_key_changed():
+    assert core.host_key_changed("Host key verification failed.")
+    assert core.host_key_changed("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @")
+    assert not core.host_key_changed("rsync error: error in rsync protocol data stream (code 12)")

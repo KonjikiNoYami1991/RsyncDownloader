@@ -2028,6 +2028,9 @@ class MainWindow(QMainWindow):
         hh.setStretchLastSection(True)
         for col, width in enumerate((220, 230, 100, 150, 105, 125, 240)):
             self.queue_view.setColumnWidth(col, width)
+        for col in (0, 1):  # nome e destinazione si adattano: l'ultima colonna resta visibile anche a finestra stretta
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        hh.setMinimumSectionSize(70)
         self.queue_view.activated.connect(lambda _i: self._open_job_log())
         a11y(self.queue_view, _("Coda trasferimenti"),
              _("Elenco dei download. Pausa, Riprendi e Annulla agiscono sulle righe selezionate, o su tutte se "

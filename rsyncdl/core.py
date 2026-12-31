@@ -794,13 +794,18 @@ class SshContext:
         shutil.rmtree(self._tmp, ignore_errors=True)
 
 
+def host_key_changed(text: str) -> bool:
+    low = text.lower()
+    return "host key verification failed" in low or "remote host identification has changed" in low
+
+
 def explain_ssh_error(stderr: str, rc: int) -> str:
     s = stderr.strip()
     low = s.lower()
     hints = []
     if "permission denied" in low and ("publickey" in low or "password" in low):
         hints.append(_("Autenticazione rifiutata: controlla utente, chiave privata o password."))
-    if "host key verification failed" in low or "remote host identification has changed" in low:
+    if host_key_changed(low):
         hints.append(_("La chiave dell'host è cambiata rispetto a known_hosts (VM reinstallata?). "
                        "Verifica e poi rimuovi la vecchia voce con: ssh-keygen -R <host>"))
     if "could not resolve hostname" in low:
@@ -1633,7 +1638,7 @@ def _file_in_use(path: str) -> bool:
 
 def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-partial",
                     names: Sequence[str] | None = None, wait: float = 3.0,
-                    in_use: Callable[[str], bool] = _file_in_use) -> int:
+                    in_use: Callable[[str], bool] = _file_in_use, current: str = "") -> int:
     """Sposta in --partial-dir i file temporanei lasciati da un rsync chiuso di forza (Windows).
 
     rsync scrive ogni file come «.nome.XXXXXX» e, se viene fermato con un segnale, lo sposta in
@@ -1642,6 +1647,8 @@ def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-part
 
     * gli elementi ``names`` di dest_dir (le sorgenti di questo trasferimento; None = tutto);
     * i temporanei modificati dopo ``since`` (l'avvio di questo trasferimento);
+    * se si sa quale file era in corso (``current``, relativo a dest_dir), solo il suo temporaneo:
+      così un file finito che per caso si chiama «.nome.abcdef» non viene scambiato per un temporaneo;
     * i file che nessun processo ha aperto: quelli in uso si riprovano per ``wait`` secondi (il
       processo appena fermato può metterci un attimo a chiuderli) e poi si lasciano dove sono.
 
@@ -1674,6 +1681,9 @@ def rescue_partials(dest_dir: str, since: float, partial_dir: str = ".rsync-part
                     walk(os.path.join(dest_dir, n))
     except OSError:
         return 0
+    if current:
+        want = os.path.normcase(os.path.normpath(os.path.join(dest_dir, *current.split("/"))))
+        found = [f for f in found if os.path.normcase(os.path.normpath(os.path.join(f[0], f[2]))) == want]
     moved = 0
     deadline = time.monotonic() + max(0.0, wait)
     while found:
@@ -1832,6 +1842,7 @@ class TransferJob:
     engine = "rsync"
     _kill_tool = ""                 # «kill» di cwRsync/MSYS2, per fermare rsync con un vero segnale
     _partial_dir = ".rsync-partial"
+    _tail: Sequence[str] = ()       # ultime righe di output, per spiegare un errore
     _ids = 0
     _ids_lock = threading.Lock()
 
@@ -1994,6 +2005,7 @@ class TransferJob:
         except (FileNotFoundError, PermissionError):
             raise RsyncDlError(_("Programma non trovato: {path}", path=argv[0])) from None
         proc = self._proc
+        self._tail = []
         _win_job_attach(proc)
         started = time.time()
         assert proc.stdout is not None
@@ -2012,6 +2024,7 @@ class TransferJob:
                 return
             if not text:
                 return
+            self._tail = [*self._tail[-29:], text]
             if log_fh is not None:
                 log_fh.write(text + "\n")
             on_line(self, text)
@@ -2037,7 +2050,8 @@ class TransferJob:
         if IS_WINDOWS and self._stop.is_set() and self.engine == "rsync" and os.path.isdir(self.dest_dir):
             # fermato di forza: i file a metà restano come temporanei, si mettono dove rsync li riprende
             names = None if self.contents else [posixpath.basename(x.rstrip("/")) for x in self.sources]
-            rescue_partials(self.dest_dir, started, self._partial_dir, names)
+            rescue_partials(self.dest_dir, started, self._partial_dir, names,
+                            current=self.progress.current_file)
         on_progress(self)
         return rc
 
@@ -2101,6 +2115,9 @@ class TransferJob:
         finally:
             if log_fh is not None:
                 log_fh.close()
+        if status == "failed" and host_key_changed("\n".join(self._tail)):
+            msg += " - " + _("La chiave dell'host è cambiata rispetto a known_hosts (VM reinstallata?). "
+                             "Verifica e poi rimuovi la vecchia voce con: ssh-keygen -R <host>")
         self.status = status
         self.result = JobResult(status, rc, msg, attempts, time.monotonic() - t0, log_file)
         on_status(self)
