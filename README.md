@@ -37,7 +37,10 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 
 - **Doppio pannello**: remoto a sinistra, locale a destra. Si scarica con il trascinamento, con il pulsante «Scarica ▶» o con Ctrl+D.
 - **Si collega con un campo solo**: scrivi `utente@server` (anche `utente@server:porta`, `ssh://…` o il comando `ssh …` incollato così com'è) e premi Invio. I server già usati vengono ricordati da soli e proposti insieme agli host di `~/.ssh/config`.
-- **Chiede solo quando serve**: la password viene chiesta se il server rifiuta la chiave; se una cartella è protetta, il programma controlla che `sudo` funzioni e propone di usarlo; Nextcloud viene riconosciuto da solo dopo la connessione.
+- **Chiave o password, come preferisci**: accanto all'indirizzo c'è il campo della password, per chi non usa le chiavi SSH. Vale per la navigazione e per i trasferimenti; non viene mai salvata.
+- **Cartelle grandi più veloci**: in rete locale una cartella da 1 GiB in su viene divisa da sola in pochi trasferimenti paralleli di peso simile.
+- **La coda sopravvive al riavvio**: i download rimasti a metà si ritrovano alla riapertura e, appena ti ricolleghi a quel server, il programma propone di riprenderli.
+- **Chiede solo quando serve**: la password viene chiesta se il server rifiuta la chiave e non l'avevi scritta; se una cartella è protetta, il programma controlla che `sudo` funzioni e propone di usarlo; Nextcloud viene riconosciuto da solo dopo la connessione.
 - **Si regola da solo**: compressione e trasferimenti simultanei vengono scelti guardando se il server è in rete locale o oltre Internet/VPN. Le opzioni tecniche restano disponibili sotto «Opzioni avanzate».
 - **Solo rsync e SSH**: la navigazione remota usa `rsync --list-only`, quindi sul server servono soltanto `sshd` e `rsync`. Funziona anche quando i file si leggono solo con `sudo`.
 - **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso, e anche per i file grandi verso FTP/FTPS, SFTP, WebDAV e S3.
@@ -204,14 +207,14 @@ Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una car
 
 1. **Connetti**: scrivi l'indirizzo nella barra in alto, per esempio `admin@192.168.1.10`, e premi Invio. Vanno bene anche `admin@server:2222`, `ssh://admin@server:2222/percorso` e il comando `ssh -p 2222 admin@server` incollato così com'è.
    - Il server viene ricordato: la volta dopo lo scegli dall'elenco dello stesso campo, dove compaiono anche gli host di `~/.ssh/config`. All'avvio trovi già pronto l'ultimo usato.
-   - Se il server rifiuta la chiave, il programma chiede la password (non viene mai salvata).
+   - **Senza chiave SSH**: scrivi la password nel campo accanto all'indirizzo. Se lo lasci vuoto e il server rifiuta la chiave, il programma la chiede da solo. La password resta in memoria finché sei collegato e non viene mai salvata, quindi va riscritta a ogni avvio. Funziona su Linux e macOS, e su Windows con cwRsync o MSYS2; con WSL servono le chiavi.
    - Se apri una cartella che il tuo utente non può leggere, il programma controlla se `sudo -n rsync` funziona e ti chiede se usarlo; la risposta vale per quel server anche le volte successive.
    - Se sul server c'è Nextcloud, un avviso nel pannello ti porta ai dati o alla scelta degli utenti.
-   - Porta, chiave, password e sudo si possono sempre impostare a mano con **Dettagli**; *File → Gestione siti* (Ctrl+S) serve per rinominare, ritoccare o eliminare i server ricordati.
+   - Utente, porta, chiave e sudo si possono sempre impostare a mano con **Dettagli**; *File → Gestione siti* (Ctrl+S) serve per rinominare, ritoccare o eliminare i server ricordati.
 2. **Naviga a sinistra** nella VM: Invio o doppio clic per entrare, Backspace per salire, Ctrl+L per scrivere un percorso.
 3. **Scegli a destra** la cartella locale di destinazione: il badge mostra lo spazio libero.
 4. **Scarica**: trascina da sinistra a destra, oppure seleziona e premi **Scarica ▶** o Ctrl+D. Con il tasto destro hai anche *Scarica in…*, *Calcola dimensione* e *Copia percorso*.
-5. **Coda**: avanzamento, velocità, tempo rimasto e file corrente. Pausa, Riprendi (anche per ritentare i falliti) e Annulla agiscono sulle righe selezionate, oppure su tutta la coda se non ne hai selezionata nessuna. Alla fine parte la verifica a checksum; **Apri cartella** ti porta ai file scaricati e **Apri log** all'elenco completo.
+5. **Coda**: se chiudi il programma, o si chiude da solo, i download verso cartelle locali non conclusi restano in coda; al riavvio, quando ti ricolleghi allo stesso server, il programma chiede se riprenderli. Quelli verso altre destinazioni (server, cloud) vanno riaccodati, perché dipendono da password che non si salvano. Poi: avanzamento, velocità, tempo rimasto e file corrente. Pausa, Riprendi (anche per ritentare i falliti) e Annulla agiscono sulle righe selezionate, oppure su tutta la coda se non ne hai selezionata nessuna. Alla fine parte la verifica a checksum; **Apri cartella** ti porta ai file scaricati e **Apri log** all'elenco completo.
 
 ### Scorciatoie da tastiera
 
@@ -241,6 +244,8 @@ Con **Scegli da solo compressione e trasferimenti simultanei** (attiva nelle nuo
 | non determinabile (es. ProxyJump, nome non risolto) | i valori indicati a mano |
 
 ![Scheda Opzioni: l'essenziale in alto, il resto sotto «Opzioni avanzate»](docs/screenshot-it-dark-opzioni.png)
+
+Con la stessa casella attiva, una cartella da almeno 1 GiB scaricata su questo computer viene prima misurata e poi divisa in al più il doppio dei trasferimenti simultanei (6 in rete locale), raggruppando le sottocartelle per peso: così lavorano più core senza riempire la coda di righe. Se quasi tutto il peso sta in una sola sottocartella non viene divisa, perché non servirebbe.
 
 Sotto la casella leggi cosa è stato scelto. Chi aggiorna da una versione precedente e aveva già impostato compressione o trasferimenti simultanei trova la casella spenta e i propri valori intatti. Una VPN che usa indirizzi privati viene trattata come rete locale: in quel caso togli la spunta e attiva la compressione a mano.
 

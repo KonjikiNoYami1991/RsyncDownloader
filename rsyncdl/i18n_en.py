@@ -786,8 +786,6 @@ EN: dict[str, str] = {
         'About…',
     'utente':
         'user',
-    'password (opzionale)':
-        'password (optional)',
     'Usa s&udo':
         'Use s&udo',
     "Legge i file con 'sudo -n rsync' (serve per i dati Nextcloud di www-data)":
@@ -1130,8 +1128,6 @@ EN: dict[str, str] = {
         'Maintenance',
     'Uscire?':
         'Quit?',
-    'Ci sono trasferimenti in corso. Metterli in pausa e uscire? Al prossimo avvio basta riaccodarli: rsync riprende dai parziali.':
-        'Transfers are running. Pause them and quit? Next time just queue them again: rsync resumes from the partial files.',
     'Errore imprevisto: {err}\nDettagli in {path}':
         'Unexpected error: {err}\nDetails in {path}',
     'collegamento':
@@ -1324,8 +1320,6 @@ EN: dict[str, str] = {
         '&Details',
     'Dettagli':
         'Details',
-    "Mostra o nasconde utente, porta, chiave, password e sudo. Di solito non servono: bastano l'indirizzo e Invio.":
-        'Shows or hides user, port, key, password and sudo. Usually not needed: the address and Enter are enough.',
     "Collegati al server (Invio nel campo dell'indirizzo)":
         'Connect to the server (Enter in the address field)',
     'Se&rver':
@@ -1336,8 +1330,6 @@ EN: dict[str, str] = {
         'Server address: user@server, user@server:port, or a pasted ssh command. The list holds the servers you have used and those in ~/.ssh/config. Press Enter to connect.',
     'Password':
         'Password',
-    "Password SSH: resta solo in memoria, non viene mai salvata. Se serve e non l'hai scritta, il programma la chiede da solo.":
-        'SSH password: kept in memory only, never saved. If it is needed and you have not typed it, the program asks for it.',
     "Elenco dei download. Pausa, Riprendi e Annulla agiscono sulle righe selezionate, o su tutte se non ce n'è nessuna selezionata; Invio apre il log.":
         'List of downloads. Pause, Resume and Cancel act on the selected rows, or on all of them when none is selected; Enter opens the log.',
     'Scegli da solo &compressione e trasferimenti simultanei (consigliato)':
@@ -1414,4 +1406,28 @@ EN: dict[str, str] = {
         'Checks that sudo works without a password and uses it to read the files',
     'tuoutente':
         'youruser',
+    'password (vuoto = chiave SSH)':
+        'password (empty = SSH key)',
+    "Password SSH, per chi non usa le chiavi: resta solo in memoria e non viene mai salvata. Lasciala vuota se entri con una chiave; se serve e non l'hai scritta, il programma la chiede da solo.":
+        'SSH password, for those who do not use keys: kept in memory only and never saved. Leave it empty if you log in with a key; if it is needed and you have not typed it, the program asks for it.',
+    "Mostra o nasconde utente, porta, chiave e sudo. Di solito non servono: bastano l'indirizzo e Invio.":
+        'Shows or hides user, port, key and sudo. Usually not needed: the address and Enter are enough.',
+    'Misuro {path} per decidere come scaricarla…':
+        'Measuring {path} to decide how to download it…',
+    '{path} è grande: divisa in {n} trasferimenti paralleli.':
+        '{path} is large: split into {n} parallel transfers.',
+    'Per riprendere questi download collegati a: {sites}':
+        'To resume these downloads connect to: {sites}',
+    'Ritrovati {n} download non conclusi ({sites}): collegati e riprenderanno da dove erano.':
+        'Found {n} unfinished downloads ({sites}): connect and they will resume where they stopped.',
+    'Download da riprendere':
+        'Downloads to resume',
+    'Ci sono {n} download di questo server rimasti a metà. Li riprendo? I file già arrivati non vengono riscaricati.':
+        'There are {n} unfinished downloads for this server. Resume them? Files that already arrived are not downloaded again.',
+    'Restano in pausa nella coda: per riprenderli premi Riprendi.':
+        'They stay paused in the queue: press Resume to continue them.',
+    'Ci sono trasferimenti in corso. Metterli in pausa e uscire? Al prossimo avvio li ritrovi nella coda e riprendono dai file parziali.':
+        'Transfers are running. Pause them and quit? On the next start you will find them in the queue and they resume from the partial files.',
+    '{base}/ ({n} cartelle, da {first})':
+        '{base}/ ({n} folders, from {first})',
 }

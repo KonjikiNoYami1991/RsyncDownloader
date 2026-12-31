@@ -264,3 +264,43 @@ def test_queue_buttons_without_selection_and_auto_options(win):
     assert (w.effective_options().compress, w.effective_options().parallel) == (True, 2)
     w.opt_auto.setChecked(False)
     assert w.opt_parallel.isEnabled() and not w.effective_options().compress
+
+
+def test_queue_survives_restart_and_big_folders_are_split(win, monkeypatch):
+    w, dd, tmp, errors, _app = win
+    monkeypatch.setattr(core, "nc_autodetect", lambda ctx: (None, False))
+    # un download rimasto a metà alla chiusura precedente, più uno di un altro server
+    mine = core.TransferJob([str(dd / "alice")], str(tmp / "ripresa"))
+    mine.site, mine.status = "me@fakehost", "running"
+    other = core.TransferJob([str(dd / "alice")], str(tmp / "altro"))
+    other.site, other.status = "me@altrove", "paused"
+    core.save_queue([mine, other])
+    assert w.queue.restore() == 2
+    restored = w.queue.model.jobs
+    assert [j.status for j in restored] == ["paused", "paused"]
+    asked = []
+    monkeypatch.setattr(gui.MainWindow, "confirm", lambda self, t, m: asked.append(t) or True)
+    w.q_host.setText("me@fakehost")
+    w.connect_vm()
+    assert wait_until(lambda: restored[0].status == "done", 60), (errors, restored[0].result)
+    assert asked == ["Download da riprendere"]
+    assert wait_until(lambda: restored[0].verified, 60), errors  # verifica finita prima di toccare la sorgente
+    assert (tmp / "ripresa" / "alice" / "files" / "nota.txt").read_text() == "ciao"
+    # quello dell'altro server non parte, nemmeno premendo Riprendi
+    w.queue.resume([restored[1]])
+    assert restored[1].status == "paused" and not (tmp / "altro").exists()
+    w.queue.persist()
+    assert [j.site for j in core.load_queue()] == ["me@altrove"]
+    # cartella grande in rete locale: divisa da sola in più trasferimenti
+    monkeypatch.setattr(core, "AUTO_SPLIT_MIN_BYTES", 1000)
+    (dd / "alice" / "files" / "Video").mkdir()
+    (dd / "alice" / "files" / "Video" / "v.bin").write_bytes(os.urandom(150_000))
+    w.network = "lan"
+    before = len(w.queue.model.jobs)
+    w._download_local([(str(dd / "alice" / "files"), True, None)], str(tmp / "diviso"))
+    assert wait_until(lambda: len(w.queue.model.jobs) > before + 1 and all(
+        j.status == "done" for j in w.queue.model.jobs[before:]), 60), errors
+    assert (tmp / "diviso" / "files" / "Video" / "v.bin").stat().st_size == 150_000
+    assert (tmp / "diviso" / "files" / "Foto" / "a.jpg").stat().st_size == 200_000
+    assert (tmp / "diviso" / "files" / "nota.txt").read_text() == "ciao"
+    assert not errors

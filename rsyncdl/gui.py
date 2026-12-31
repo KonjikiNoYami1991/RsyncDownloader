@@ -1307,6 +1307,33 @@ class QueueManager(QObject):
         self._enabling = False
         self.running: set[int] = set()
         self.jobChanged.connect(self.model.refresh)
+        # la coda si salva su disco poco dopo ogni cambiamento, per ritrovarla al prossimo avvio
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(3000)
+        self._save_timer.timeout.connect(self.persist)
+        self.jobChanged.connect(lambda _i: self._save_soon())
+        self.model.rowsInserted.connect(lambda *_a: self._save_soon())
+        self.model.rowsRemoved.connect(lambda *_a: self._save_soon())
+
+    def _save_soon(self) -> None:
+        if not self._save_timer.isActive():
+            self._save_timer.start()
+
+    def persist(self) -> None:
+        core.save_queue(self.model.jobs)
+
+    def restore(self) -> int:
+        """Rimette in coda, in pausa, i download rimasti a metà alla chiusura precedente."""
+        jobs = core.load_queue()
+        if jobs:
+            self.model.add(jobs)
+        return len(jobs)
+
+    def mine(self, job: TransferJob) -> bool:
+        """True se il lavoro appartiene al server collegato adesso (o non si sa di chi sia)."""
+        ctx = self.win.ctx
+        return bool(ctx) and job.site in ("", ctx.profile.name)
 
     def add(self, jobs: list[TransferJob]) -> None:
         self.model.add(jobs)
@@ -1345,9 +1372,9 @@ class QueueManager(QObject):
         for j in self.model.jobs:
             if len(self.running) >= limit:
                 break
-            if j.status == "queued" and j.id not in self.running:
+            if j.status == "queued" and j.id not in self.running and self.mine(j):
                 self._launch(j)
-        if not self.running and not any(j.status == "queued" for j in self.model.jobs):
+        if not self.running and not any(j.status == "queued" and self.mine(j) for j in self.model.jobs):
             self.active = False
             self.finished.emit()
 
@@ -1394,8 +1421,11 @@ class QueueManager(QObject):
                 self.jobChanged.emit(j.id)
 
     def resume(self, jobs: list[TransferJob]) -> None:
+        other = sorted({j.site for j in jobs if not self.mine(j) and j.site})
+        if other:
+            self.win.status(_("Per riprendere questi download collegati a: {sites}", sites=", ".join(other)), 10000)
         for j in jobs:
-            if j.status in ("paused", "failed", "cancelled", "warning"):
+            if j.status in ("paused", "failed", "cancelled", "warning") and self.mine(j):
                 j.reset_for_resume()
                 self.jobChanged.emit(j.id)
         self.start()
@@ -1802,6 +1832,11 @@ class MainWindow(QMainWindow):
         self._shortcuts()
         self._tab_order()
         self.reload_profiles()
+        restored = self.queue.restore()
+        if restored:
+            sites = sorted({j.site for j in self.queue.model.jobs if j.site})
+            self.log(_("Ritrovati {n} download non conclusi ({sites}): collegati e riprenderanno da dove erano.",
+                       n=restored, sites=", ".join(sites)))
         QTimer.singleShot(0, self._init_backend)
         self.log(_("{app} {ver} avviato. Log dei trasferimenti in {path}", app=APP_NAME, ver=__version__,
                    path=core.log_dir()))
@@ -1883,8 +1918,9 @@ class MainWindow(QMainWindow):
         self.q_key.setPlaceholderText(_("chiave privata (opzionale)"))
         self.q_pass = QLineEdit()
         self.q_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        self.q_pass.setPlaceholderText(_("password (opzionale)"))
-        self.q_pass.setMaximumWidth(190)
+        self.q_pass.setPlaceholderText(_("password (vuoto = chiave SSH)"))
+        self.q_pass.setMinimumWidth(200)
+        self.q_pass.setMaximumWidth(260)
         self.q_sudo = QCheckBox(_("Usa s&udo"))
         a11y(self.q_sudo, _("Usa sudo"), _("Legge i file con 'sudo -n rsync' (serve per i dati Nextcloud di www-data)"))
         self.btn_sites = tool_button("sites", _("Gestione siti"), _("Gestione siti (Ctrl+S)"), self.open_site_manager)
@@ -1892,8 +1928,8 @@ class MainWindow(QMainWindow):
         self.btn_details.setCheckable(True)
         self.btn_details.setMinimumHeight(36)
         ICONS.set(self.btn_details, "chevron-down")
-        a11y(self.btn_details, _("Dettagli"), _("Mostra o nasconde utente, porta, chiave, password e sudo. Di solito "
-                                                "non servono: bastano l'indirizzo e Invio."))
+        a11y(self.btn_details, _("Dettagli"), _("Mostra o nasconde utente, porta, chiave e sudo. Di solito non "
+                                                "servono: bastano l'indirizzo e Invio."))
         self.btn_details.toggled.connect(self._toggle_details)
         self.btn_connect = push_button(_("Connetti"), _("Collegati al server (Invio nel campo dell'indirizzo)"),
                                        self.toggle_connection, "plug", primary=True)
@@ -1907,6 +1943,13 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.btn_sites)
         lay.addWidget(lab)
         lay.addWidget(self.q_profile, 1)
+        plab = QLabel(_("Pass&word"))
+        plab.setBuddy(self.q_pass)
+        a11y(self.q_pass, _("Password"), _("Password SSH, per chi non usa le chiavi: resta solo in memoria e non "
+                                           "viene mai salvata. Lasciala vuota se entri con una chiave; se serve e "
+                                           "non l'hai scritta, il programma la chiede da solo."))
+        lay.addWidget(plab)
+        lay.addWidget(self.q_pass)
         lay.addWidget(self.btn_details)
         lay.addWidget(self.btn_connect)
         # dettagli: nascosti finché non servono
@@ -1927,12 +1970,6 @@ class MainWindow(QMainWindow):
             dl.addWidget(w, stretch)
         dl.addWidget(tool_button("folder-open", _("Scegli la chiave"), _("Scegli il file della chiave privata"),
                                  self._browse_key))
-        plab = QLabel(_("Pass&word"))
-        plab.setBuddy(self.q_pass)
-        a11y(self.q_pass, _("Password"), _("Password SSH: resta solo in memoria, non viene mai salvata. Se serve "
-                                           "e non l'hai scritta, il programma la chiede da solo."))
-        dl.addWidget(plab)
-        dl.addWidget(self.q_pass, 1)
         dl.addWidget(self.q_sudo)
         self.details.hide()
         outer.addWidget(self.details)
@@ -2262,8 +2299,8 @@ class MainWindow(QMainWindow):
         sc("Alt+3", self.queue_view.setFocus)
 
     def _tab_order(self) -> None:
-        order = [self.btn_sites, self.q_profile, self.btn_details, self.btn_connect, self.q_user, self.q_port,
-                 self.q_key, self.q_pass, self.q_sudo, self.remote_pane.btn_up, self.remote_pane.btn_home,
+        order = [self.btn_sites, self.q_profile, self.q_pass, self.btn_details, self.btn_connect, self.q_user,
+                 self.q_port, self.q_key, self.q_sudo, self.remote_pane.btn_up, self.remote_pane.btn_home,
                  self.remote_pane.btn_refresh, self.remote_pane.path, self.remote_pane.btn_nc,
                  self.remote_pane.view, self.btn_dl, self.local_pane.btn_up, self.local_pane.path,
                  self.local_pane.view, self.tabs]
@@ -2494,8 +2531,8 @@ class MainWindow(QMainWindow):
             self.backend = b
             self.log(_("rsync locale: {ver} [{kind}] {label}", ver=b.version_text, kind=b.kind, label=b.label))
             self.q_pass.setEnabled(b.supports_password)
-            if not b.supports_password:
-                self.q_pass.setPlaceholderText(_("solo chiavi SSH"))
+            self.q_pass.setPlaceholderText(_("password (vuoto = chiave SSH)") if b.supports_password
+                                           else _("solo chiavi SSH"))
 
         def missing(msg: str) -> None:
             self.backend = None
@@ -2615,12 +2652,29 @@ class MainWindow(QMainWindow):
             self.remote_pane.navigate(prof.remote_start or prof.nc_datadir or self.remote_home)
             self.remote_pane.view.setFocus()
             self._nc_autodetect()
+            self._offer_resume()
 
         def fail(msg: str) -> None:
             reset()
             self.error(_("Connessione non riuscita"), msg)
 
         run_bg(work, ok, fail)
+
+    def _offer_resume(self) -> None:
+        """Dopo la connessione: se ci sono download di questo server rimasti a metà, propone di riprenderli."""
+        ctx = self.ctx
+        if not ctx:
+            return
+        pending = [j for j in self.queue.model.jobs if j.status == "paused" and j.site == ctx.profile.name]
+        if not pending:
+            return
+        self.tabs.setCurrentIndex(0)
+        if self.confirm(_("Download da riprendere"), _(
+                "Ci sono {n} download di questo server rimasti a metà. Li riprendo? I file già arrivati non "
+                "vengono riscaricati.", n=len(pending))):
+            self.queue.resume(pending)
+        else:
+            self.status(_("Restano in pausa nella coda: per riprenderli premi Riprendi."))
 
     def _show_connected(self) -> None:
         if not self.ctx:
@@ -2733,6 +2787,24 @@ class MainWindow(QMainWindow):
                 run_bg(lambda p=p, snap=snap: core.split_job(ctx, p, dest,
                                                              core.scan_tree(ctx, p, self._filters_for(p)), snap),
                        self._enqueue, lambda m: self.error(_("Divisione cartella"), m))
+            elif is_dir and opts.auto_tune and opts.parallel > 1 and not opts.dry_run:
+                # regolazione automatica: prima si misura la cartella, poi si decide se dividerla
+                self.status(_("Misuro {path} per decidere come scaricarla…", path=p), 0)
+                snap = TransferOptions.from_dict(opts.to_dict())
+
+                def plan(p: str = p, snap: TransferOptions = snap) -> list[TransferJob]:
+                    scan = core.scan_tree(ctx, p, self._filters_for(p))
+                    if core.should_auto_split(scan, snap.parallel):
+                        return core.split_job(ctx, p, dest, scan, snap, max_jobs=snap.parallel * 2)
+                    return [TransferJob([p], dest, size_hint=scan.total_bytes)]
+
+                def planned(jobs: list[TransferJob], p: str = p) -> None:
+                    if len(jobs) > 1:
+                        self.log(_("{path} è grande: divisa in {n} trasferimenti paralleli.", path=p, n=len(jobs)))
+                    self.statusBar().clearMessage()
+                    self._enqueue(jobs)
+
+                run_bg(plan, planned, lambda m: self.error(_("Divisione cartella"), m))
             else:
                 self._enqueue([TransferJob([p], dest, size_hint=None if is_dir else size, src_is_dir=is_dir)],
                               scan=is_dir)
@@ -2804,6 +2876,9 @@ class MainWindow(QMainWindow):
     def _enqueue(self, jobs: list[TransferJob], scan: bool = False) -> None:
         if not jobs:
             return
+        if self.ctx:
+            for j in jobs:
+                j.site = self.ctx.profile.name
         self.queue.add(jobs)
         for j in jobs:
             self.log(_("In coda: {src} -> {dst}", src=", ".join(j.sources), dst=j.dest_dir))
@@ -2858,7 +2933,8 @@ class MainWindow(QMainWindow):
 
     def _queue_finished(self) -> None:
         self._update_global_progress()
-        jobs = [j for j in self.queue.model.jobs if j.status in ("done", "warning") and not j.verified]
+        jobs = [j for j in self.queue.model.jobs
+                if j.status in ("done", "warning") and not j.verified and self.queue.mine(j)]
 
         def maint_off() -> None:
             if self.maintenance_on and self.ctx:
@@ -3076,14 +3152,15 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e) -> None:
         if self.queue.busy():
             ans = QMessageBox.question(self, _("Uscire?"), _("Ci sono trasferimenti in corso. Metterli in pausa e "
-                                                             "uscire? Al prossimo avvio basta riaccodarli: rsync "
-                                                             "riprende dai parziali."))
+                                                             "uscire? Al prossimo avvio li ritrovi nella coda e "
+                                                             "riprendono dai file parziali."))
             if ans != QMessageBox.StandardButton.Yes:
                 e.ignore()
                 return
             self.queue.stop_all()
             self.queue.pool.waitForDone(20000)
         self._maintenance_off_sync()
+        self.queue.persist()
         if self.ctx:
             self.ctx.close()
         for plan in self._plans:

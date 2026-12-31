@@ -395,3 +395,73 @@ def test_sudo_available_and_auth_error(remote, monkeypatch):
     assert not core.sudo_available(ctx)
     assert core.is_auth_error("me@h: Permission denied (publickey,password).")
     assert not core.is_auth_error("rsync: opendir failed: Permission denied (13)")
+
+
+# ------------------------------------- divisione automatica, coda salvata ---
+def test_should_auto_split(monkeypatch):
+    monkeypatch.setattr(core, "AUTO_SPLIT_MIN_BYTES", 1000)
+    scan = core.ScanResult(total_bytes=5000, per_child={"a": 2500, "b": 2000, "c": 500})
+    assert core.should_auto_split(scan, 3)
+    assert not core.should_auto_split(scan, 1)                                    # un solo trasferimento
+    assert not core.should_auto_split(core.ScanResult(total_bytes=900, per_child={"a": 500, "b": 400}), 3)
+    assert not core.should_auto_split(core.ScanResult(total_bytes=5000, per_child={"a": 4990, "b": 10}), 3)
+    assert not core.should_auto_split(core.ScanResult(total_bytes=5000, per_child={"a": 5000}), 3)
+
+
+@pytestmark_int
+def test_split_job_groups_and_downloads(remote):
+    ctx, dd, tmp = remote
+    src = dd / "tante"
+    for i in range(7):
+        (src / f"d{i}").mkdir(parents=True)
+        (src / f"d{i}" / "f.bin").write_bytes(os.urandom(1000 * (i + 1)))
+    (src / "sciolto.txt").write_text("x")
+    scan = core.scan_tree(ctx, str(src))
+    jobs = core.split_job(ctx, str(src), str(tmp / "out"), scan, TransferOptions(), max_jobs=3)
+    assert len(jobs) == 4  # tre gruppi di cartelle + i file sciolti
+    grouped = [j for j in jobs if not j.contents]
+    assert sorted(s for j in grouped for s in j.sources) == sorted(str(src / f"d{i}") for i in range(7))
+    weights = [j.size_hint for j in grouped]
+    assert max(weights) - min(weights) <= 7000  # gruppi di peso simile
+    opts = TransferOptions(verify_after=False)
+    for j in jobs:
+        assert j.run(ctx, opts).status == "done"
+        assert j.verify(ctx, opts)[0] == 0
+    for i in range(7):
+        assert (tmp / "out" / "tante" / f"d{i}" / "f.bin").stat().st_size == 1000 * (i + 1)
+    assert (tmp / "out" / "tante" / "sciolto.txt").read_text() == "x"
+    # senza limite: un lavoro per sottocartella, come prima
+    assert len(core.split_job(ctx, str(src), str(tmp / "out"), scan, TransferOptions())) == 8
+
+
+def test_queue_is_saved_and_restored(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "config_dir", lambda: tmp_path / "cfg")
+    a = TransferJob(["/srv/a", "/srv/b"], str(tmp_path / "dl"), label="gruppo", size_hint=123)
+    a.site, a.status = "me@nas", "running"
+    b = TransferJob(["/srv/c"], str(tmp_path / "dl"), contents=True, extra_filters=["--exclude=/*/"], src_is_dir=True)
+    b.site, b.status = "me@nas", "failed"
+    done = TransferJob(["/srv/d"], str(tmp_path / "dl"))
+    done.status = "done"
+    cancelled = TransferJob(["/srv/e"], str(tmp_path / "dl"))
+    cancelled.status = "cancelled"
+    core.save_queue([a, b, done, cancelled])
+    text = core.queue_path().read_text(encoding="utf-8")
+    assert "password" not in text.lower()
+    back = core.load_queue()
+    assert [(j.sources, j.label, j.site, j.status, j.size_hint) for j in back] == [
+        (["/srv/a", "/srv/b"], "gruppo", "me@nas", "paused", 123), (["/srv/c"], "c", "me@nas", "paused", None)]
+    assert back[1].contents and back[1].extra_filters == ["--exclude=/*/"]
+    core.save_queue([done])  # niente da riprendere: il file sparisce
+    assert not core.queue_path().exists() and core.load_queue() == []
+    core.queue_path().write_text("{rotto", encoding="utf-8")
+    assert core.load_queue() == []
+
+
+def test_askpass_mode(monkeypatch, capsys):
+    from rsyncdl import cli
+
+    assert core.askpass_main() is None
+    monkeypatch.setenv("RSYNCDL_ASKPASS", "1")
+    monkeypatch.setenv("RSYNCDL_SSH_PASS", "se greta")
+    assert cli.main(["qualsiasi", "richiesta di ssh"]) == 0
+    assert capsys.readouterr().out == "se greta\n"

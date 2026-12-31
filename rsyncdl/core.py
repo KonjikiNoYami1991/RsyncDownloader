@@ -35,6 +35,12 @@ Changelog
     server per aprire i dati o scegliere gli utenti; la ricerca usa poche chiamate rsync in tutto.
     Aggiunto: regolazione automatica di compressione e trasferimenti simultanei in base alla rete
     (locale o Internet); le opzioni tecniche sono raccolte sotto «Opzioni avanzate».
+    Aggiunto: campo della password accanto all'indirizzo, per chi non usa le chiavi SSH; su Windows
+    la password funziona anche con cwRsync e MSYS2 (ssh la chiede all'eseguibile «rsyncdl»).
+    Aggiunto: con la regolazione automatica, le cartelle da 1 GiB in su si dividono da sole in pochi
+    trasferimenti paralleli di peso simile (sottocartelle raggruppate, coda corta).
+    Aggiunto: la coda dei download verso cartelle locali si salva e si ritrova al riavvio; alla
+    connessione il programma propone di riprenderli. I download restano legati al loro server.
     Modificato: Pausa, Riprendi e Annulla agiscono su tutta la coda se non c'è una selezione; a
     coda finita un pulsante apre la cartella di destinazione; testi dell'interfaccia semplificati.
 
@@ -323,8 +329,12 @@ class Backend:
 
     @property
     def supports_password(self) -> bool:
-        # SSH_ASKPASS con script shell: solo con ssh POSIX nativo.
-        return self.kind == "native" and not IS_WINDOWS
+        # ssh chiede la password a un programma (SSH_ASKPASS): con ssh POSIX nativo è un piccolo
+        # script shell; con cwRsync e MSYS2 su Windows è l'eseguibile «rsyncdl» di questo programma.
+        # Con WSL ssh gira dentro Linux e non può lanciare un programma Windows: solo chiavi.
+        if self.kind == "native" and not IS_WINDOWS:
+            return True
+        return self.kind in ("cwrsync", "msys2") and askpass_program() is not None
 
     @property
     def supports_mux(self) -> bool:
@@ -338,6 +348,33 @@ class Backend:
         # Numeri senza separatori locali nell'output di rsync.
         env["LC_NUMERIC"] = "C"
         return env
+
+
+def askpass_program() -> str | None:
+    """L'eseguibile «rsyncdl» che ssh può lanciare per farsi dare la password (vedi cli.main).
+
+    Serve dove non c'è una shell per eseguire uno script, cioè su Windows: sta accanto
+    all'eseguibile del programma (versione compilata) oppure tra gli script dell'ambiente Python.
+    """
+    exe = Path(sys.executable).resolve()
+    names = ("rsyncdl.exe", "rsyncdl") if IS_WINDOWS else ("rsyncdl",)
+    for folder in (exe.parent, exe.parent / "Scripts", exe.parent / "bin"):
+        for name in names:
+            cand = folder / name
+            if cand.is_file() and cand != exe:
+                return str(cand)
+    if getattr(sys, "frozen", False) and exe.stem.lower() == "rsyncdl":
+        return str(exe)
+    return shutil.which("rsyncdl")
+
+
+def askpass_main() -> int | None:
+    """Se questo processo è stato lanciato da ssh per avere la password, la stampa ed esce (0)."""
+    if os.environ.get("RSYNCDL_ASKPASS") != "1":
+        return None
+    sys.stdout.write(os.environ.get("RSYNCDL_SSH_PASS", "") + "\n")
+    sys.stdout.flush()
+    return 0
 
 
 _RSYNC_VER_RE = re.compile(r"rsync\s+version\s+v?(\d+)\.(\d+)\.(\d+)")
@@ -623,11 +660,18 @@ class SshContext:
         tmp_base = "/tmp" if os.path.isdir("/tmp") and not IS_WINDOWS else None  # socket corti (macOS)
         self._tmp = tempfile.mkdtemp(prefix="rsdl-", dir=tmp_base)
         self._askpass: str | None = None
+        self._askpass_exe = False
         if profile.password and backend.supports_password:
-            self._askpass = os.path.join(self._tmp, "askpass.sh")
-            with open(self._askpass, "w", encoding="utf-8") as fh:
-                fh.write('#!/bin/sh\nprintf "%s\\n" "$RSYNCDL_SSH_PASS"\n')
-            os.chmod(self._askpass, 0o700)
+            helper = askpass_program() if backend.kind != "native" or os.environ.get("RSYNCDL_ASKPASS_EXE") else None
+            if helper:
+                # Windows (cwRsync/MSYS2): niente shell per uno script, si usa il nostro eseguibile
+                self._askpass = backend.local_path(helper)
+                self._askpass_exe = True
+            else:
+                self._askpass = os.path.join(self._tmp, "askpass.sh")
+                with open(self._askpass, "w", encoding="utf-8") as fh:
+                    fh.write('#!/bin/sh\nprintf "%s\\n" "$RSYNCDL_SSH_PASS"\n')
+                os.chmod(self._askpass, 0o700)
 
     def _ssh_opts(self, mux: bool) -> list[str]:
         p = self.profile
@@ -661,6 +705,8 @@ class SshContext:
             env["SSH_ASKPASS_REQUIRE"] = "force"  # OpenSSH >= 8.4
             env.setdefault("DISPLAY", ":0")
             env["RSYNCDL_SSH_PASS"] = self.profile.password
+            if self._askpass_exe:
+                env["RSYNCDL_ASKPASS"] = "1"
         return env
 
     def ssh_argv(self, remote_cmd: str, mux: bool = True) -> list[str]:
@@ -1580,6 +1626,7 @@ class TransferJob:
         self.progress = Progress()
         self.result: JobResult | None = None
         self.verified = False
+        self.site = ""                      # nome del server a cui appartiene (coda salvata, cambio di server)
         self.notes: list[str] = []
         self._proc: subprocess.Popen | None = None
         self._stop = threading.Event()
@@ -1844,8 +1891,11 @@ JobFactory = Callable[..., TransferJob]
 
 def split_job(ctx: SshContext, source: str, dest_dir: str, scan: ScanResult | None = None,
               opts: TransferOptions | None = None, factory: JobFactory | None = None,
-              remote_dest: bool = False) -> list[TransferJob]:
+              remote_dest: bool = False, max_jobs: int = 0) -> list[TransferJob]:
     """Divide una cartella in un lavoro per sottocartella + uno per i file sciolti.
+
+    Con ``max_jobs`` le sottocartelle vengono raggruppate in al più ``max_jobs`` lavori di peso
+    simile (ognuno con più sorgenti), così la coda resta corta anche con centinaia di sottocartelle.
 
     I lavori sono ordinati dal più grande al più piccolo, così i rsync paralleli finiscono
     insieme. La destinazione è la stessa che avrebbe il download della cartella intera.
@@ -1860,10 +1910,25 @@ def split_job(ctx: SshContext, source: str, dest_dir: str, scan: ScanResult | No
     base = posixpath.basename(source) or "root"
     target = posixpath.join(dest_dir, base) if remote_dest else os.path.join(dest_dir, base)
     sizes = scan.per_child if scan else {}
-    jobs: list[TransferJob] = [
-        make([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name))
-        for e in entries if e.is_dir
-    ]
+    dirs = [e for e in entries if e.is_dir]
+    jobs: list[TransferJob]
+    if max_jobs and len(dirs) > max_jobs:
+        # dal più grande al più piccolo, ognuno nel gruppo al momento più leggero
+        groups: list[list[RemoteEntry]] = [[] for _ in range(max_jobs)]
+        weights = [0] * max_jobs
+        for e in sorted(dirs, key=lambda e: -sizes.get(e.name, 0)):
+            i = weights.index(min(weights))
+            groups[i].append(e)
+            weights[i] += sizes.get(e.name, 0) or 1
+        jobs = []
+        for group, weight in zip(groups, weights):
+            names = sorted(e.name for e in group)
+            label = f"{base}/{names[0]}" if len(names) == 1 else _(
+                "{base}/ ({n} cartelle, da {first})", base=base, n=len(names), first=names[0])
+            jobs.append(make([e.path for e in sorted(group, key=lambda e: e.name)], target, label=label,
+                             size_hint=weight if scan else None))
+    else:
+        jobs = [make([e.path], target, label=f"{base}/{e.name}", size_hint=sizes.get(e.name)) for e in dirs]
     if any(not e.is_dir for e in entries):
         loose = sum(sizes.get(e.name, e.size) for e in entries if not e.is_dir)
         jobs.append(make([source], target, label=_("{base}/ (file sciolti)", base=base), contents=True,
@@ -1871,6 +1936,75 @@ def split_job(ctx: SshContext, source: str, dest_dir: str, scan: ScanResult | No
     if not jobs:
         jobs.append(make([source], dest_dir, label=base))
     jobs.sort(key=lambda j: -(j.size_hint or 0))
+    return jobs
+
+
+AUTO_SPLIT_MIN_BYTES = 1024 ** 3  # sotto 1 GiB dividere non fa guadagnare nulla
+
+
+def should_auto_split(scan: ScanResult, parallel: int) -> bool:
+    """True se conviene dividere da soli una cartella: è grande, ci sono più trasferimenti
+    simultanei a disposizione e il peso sta in almeno due sottocartelle (non tutto in una)."""
+    if parallel < 2 or scan.total_bytes < AUTO_SPLIT_MIN_BYTES:
+        return False
+    big = sorted(scan.per_child.values(), reverse=True)
+    return len(big) >= 2 and big[1] >= scan.total_bytes // 20
+
+
+def queue_path() -> Path:
+    return config_dir() / "queue.json"
+
+
+_QUEUE_KEEP = ("queued", "running", "retrying", "paused", "failed")
+
+
+def save_queue(jobs: Iterable[TransferJob]) -> None:
+    """Salva i download verso cartelle locali non ancora conclusi, per ritrovarli al prossimo avvio.
+
+    Si salvano solo percorsi ed etichette, mai password. I trasferimenti verso altre destinazioni
+    (server, share non montate, cloud) non si salvano: dipendono da credenziali chieste al momento.
+    """
+    rows = []
+    for j in jobs:
+        if type(j) is not TransferJob or j.status not in _QUEUE_KEEP:
+            continue
+        rows.append({"sources": j.sources, "dest_dir": j.dest_dir, "label": j.label, "contents": j.contents,
+                     "extra_filters": j.extra_filters, "size_hint": j.size_hint, "src_is_dir": j.src_is_dir,
+                     "site": j.site})
+    path = queue_path()
+    text = json.dumps({"version": 1, "jobs": rows}, indent=1, ensure_ascii=False)
+    try:
+        if not rows:
+            if path.exists():
+                path.unlink()
+            return
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return
+        atomic_write_text(path, text)
+    except OSError:
+        pass  # la coda salvata è una comodità: un disco pieno non deve fermare i trasferimenti
+
+
+def load_queue() -> list[TransferJob]:
+    """I download salvati da save_queue, in pausa; lista vuota se non ce ne sono o il file è rovinato."""
+    try:
+        data = json.loads(queue_path().read_text(encoding="utf-8"))
+        rows = data.get("jobs", []) if isinstance(data, dict) else []
+    except (OSError, ValueError):
+        return []
+    jobs: list[TransferJob] = []
+    for r in rows:
+        try:
+            j = TransferJob([str(s) for s in r["sources"]], str(r["dest_dir"]), label=str(r.get("label", "")),
+                            contents=bool(r.get("contents")),
+                            extra_filters=[str(x) for x in r.get("extra_filters", [])],
+                            size_hint=int(r["size_hint"]) if r.get("size_hint") is not None else None,
+                            src_is_dir=bool(r.get("src_is_dir", True)))
+        except (KeyError, TypeError, ValueError, RsyncDlError):
+            continue
+        j.site = str(r.get("site", ""))
+        j.status = "paused"
+        jobs.append(j)
     return jobs
 
 

@@ -37,7 +37,10 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 
 - **Dual pane**: remote on the left, local on the right. Download by drag and drop, with the «Download ▶» button or with Ctrl+D.
 - **One field to connect**: type `user@server` (also `user@server:port`, `ssh://…` or a pasted `ssh …` command) and press Enter. Servers you have used are remembered and offered together with the hosts in `~/.ssh/config`.
-- **Asks only when needed**: the password is requested if the server rejects the key; if a folder is protected, the app checks that `sudo` works and offers to use it; Nextcloud is recognised automatically after connecting.
+- **Key or password, as you prefer**: next to the address there is the password field, for those who do not use SSH keys. It works for browsing and for transfers; it is never saved.
+- **Faster large folders**: on a local network a folder of 1 GiB or more is split by itself into a few parallel transfers of similar weight.
+- **The queue survives a restart**: unfinished downloads are found again on reopening and, as soon as you reconnect to that server, the app offers to resume them.
+- **Asks only when needed**: the password is requested if the server rejects the key and you had not typed it; if a folder is protected, the app checks that `sudo` works and offers to use it; Nextcloud is recognised automatically after connecting.
 - **Tunes itself**: compression and simultaneous transfers are picked by checking whether the server is on the local network or across the Internet/VPN. The technical options remain available under «Advanced options».
 - **Only rsync and SSH**: remote browsing uses `rsync --list-only`, so the server only needs `sshd` and `rsync`. It also works when files can only be read through `sudo`.
 - **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP, WebDAV and S3.
@@ -204,14 +207,14 @@ Releases are made by GitHub Actions (`.github/workflows/release.yml`). On every 
 
 1. **Connect**: type the address in the top bar, for example `admin@192.168.1.10`, and press Enter. `admin@server:2222`, `ssh://admin@server:2222/path` and a pasted `ssh -p 2222 admin@server` command work too.
    - The server is remembered: next time pick it from the list of the same field, which also shows the hosts in `~/.ssh/config`. On startup the last one used is already filled in.
-   - If the server rejects the key, the app asks for the password (it is never saved).
+   - **Without an SSH key**: type the password in the field next to the address. If you leave it empty and the server rejects the key, the app asks for it. The password stays in memory while you are connected and is never saved, so it must be typed again on each start. It works on Linux and macOS, and on Windows with cwRsync or MSYS2; with WSL keys are required.
    - If you open a folder your user cannot read, the app checks whether `sudo -n rsync` works and asks whether to use it; the answer is kept for that server.
    - If the server hosts Nextcloud, a notice in the pane takes you to the data or to the user selection.
-   - Port, key, password and sudo can always be set by hand with **Details**; *File → Site manager* (Ctrl+S) is for renaming, tweaking or deleting remembered servers.
+   - User, port, key and sudo can always be set by hand with **Details**; *File → Site manager* (Ctrl+S) is for renaming, tweaking or deleting remembered servers.
 2. **Browse the VM on the left**: Enter or double-click to open, Backspace to go up, Ctrl+L to type a path.
 3. **Pick the local destination on the right**: the badge shows the free space.
 4. **Download**: drag from left to right, or select and press **Download ▶** or Ctrl+D. The right-click menu also has *Download to…*, *Compute size* and *Copy path*.
-5. **Queue**: progress, speed, time left and current file. Pause, Resume (also to retry failed items) and Cancel act on the selected rows, or on the whole queue when none is selected. A checksum verification runs at the end; **Open folder** takes you to the downloaded files and **Open log** to the full list.
+5. **Queue**: if you close the app, or it closes by itself, unfinished downloads to local folders stay in the queue; after restarting, when you reconnect to the same server, the app asks whether to resume them. Those going to other destinations (servers, cloud) must be queued again, because they depend on passwords that are not saved. Then: progress, speed, time left and current file. Pause, Resume (also to retry failed items) and Cancel act on the selected rows, or on the whole queue when none is selected. A checksum verification runs at the end; **Open folder** takes you to the downloaded files and **Open log** to the full list.
 
 ### Keyboard shortcuts
 
@@ -239,6 +242,8 @@ With **Pick compression and simultaneous transfers automatically** (on in new in
 | local (private address) | no compression, up to 3 transfers at once |
 | Internet or VPN (public address, including the 100.64.0.0/10 range used by Tailscale) | compression, up to 2 transfers at once |
 | unknown (e.g. ProxyJump, unresolved name) | the values set by hand |
+
+With the same checkbox on, a folder of at least 1 GiB downloaded to this computer is first measured and then split into at most twice the simultaneous transfers (6 on a local network), grouping subfolders by weight: more cores work without filling the queue with rows. If almost all the weight is in a single subfolder it is not split, because it would not help.
 
 The line under the checkbox says what was chosen. If you upgrade from an earlier version and had already set compression or simultaneous transfers, the checkbox is off and your values are untouched. A VPN that uses private addresses is treated as a local network: in that case untick the box and enable compression by hand.
 

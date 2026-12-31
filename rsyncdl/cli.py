@@ -502,6 +502,9 @@ def selftest() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    asked = core.askpass_main()  # lanciato da ssh per avere la password (Windows): stampa ed esce
+    if asked is not None:
+        return asked
     argv = list(sys.argv[1:] if argv is None else argv)
     # la lingua serve prima di costruire l'help: --lang, poi config, poi sistema
     lang = AppConfig.load().language
