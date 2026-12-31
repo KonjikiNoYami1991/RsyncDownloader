@@ -465,3 +465,20 @@ def test_askpass_mode(monkeypatch, capsys):
     monkeypatch.setenv("RSYNCDL_SSH_PASS", "se greta")
     assert cli.main(["qualsiasi", "richiesta di ssh"]) == 0
     assert capsys.readouterr().out == "se greta\n"
+
+
+def test_windows_home_ssh_opts(tmp_path):
+    home = tmp_path / "Utente Prova"
+    msys = core.Backend("msys2", ["rsync"], ["ssh"])
+    opts = core.windows_home_ssh_opts(msys, False, str(home))
+    assert (home / ".ssh").is_dir()  # senza la cartella ssh non salverebbe la chiave del server
+    assert opts == ["-o", "UserKnownHostsFile=" + msys.local_path(str(home / ".ssh" / "known_hosts"))]
+    (home / ".ssh" / "id_ed25519").write_text("k")
+    (home / ".ssh" / "id_rsa").write_text("k")
+    opts = core.windows_home_ssh_opts(msys, False, str(home))
+    assert opts[2:] == ["-i", msys.local_path(str(home / ".ssh" / "id_ed25519")),
+                        "-i", msys.local_path(str(home / ".ssh" / "id_rsa"))]
+    # con una chiave scelta dall'utente non se ne aggiungono altre
+    assert len(core.windows_home_ssh_opts(msys, True, str(home))) == 2
+    assert core.windows_home_ssh_opts(core.Backend("native", ["rsync"], ["ssh"]), False, str(home)) == []
+    assert core.windows_home_ssh_opts(core.Backend("wsl", ["rsync"], ["ssh"]), False, str(home)) == []

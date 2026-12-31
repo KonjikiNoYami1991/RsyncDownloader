@@ -35,6 +35,9 @@ Changelog
     server per aprire i dati o scegliere gli utenti; la ricerca usa poche chiamate rsync in tutto.
     Aggiunto: regolazione automatica di compressione e trasferimenti simultanei in base alla rete
     (locale o Internet); le opzioni tecniche sono raccolte sotto «Opzioni avanzate».
+    Corretto: su Windows con cwRsync e MSYS2 la chiave del server viene salvata in
+    %USERPROFILE%/.ssh/known_hosts (prima poteva non essere salvata affatto) e le chiavi
+    personali di quella cartella vengono trovate da sole.
     Aggiunto: campo della password accanto all'indirizzo, per chi non usa le chiavi SSH; su Windows
     la password funziona anche con cwRsync e MSYS2 (ssh la chiede all'eseguibile «rsyncdl»).
     Aggiunto: con la regolazione automatica, le cartelle da 1 GiB in su si dividono da sole in pochi
@@ -650,6 +653,32 @@ def _rsh_quote(arg: str) -> str:
     return f"'{arg}'"
 
 
+WINDOWS_DEFAULT_KEYS = ("id_ed25519", "id_ecdsa", "id_rsa")
+
+
+def windows_home_ssh_opts(backend: Backend, has_identity: bool, home: str = "") -> list[str]:
+    """Opzioni per far usare a ssh di cwRsync/MSYS2 la cartella .ssh dell'utente Windows.
+
+    Quegli ssh ignorano HOME e cercano known_hosts e chiavi in /home/<utente> dentro la loro
+    installazione, che spesso non esiste: la chiave del server non verrebbe mai salvata (quindi
+    un server cambiato non verrebbe segnalato) e le chiavi di %USERPROFILE%/.ssh non si
+    troverebbero. Vanno in coda: per ssh vale la prima opzione, quindi quelle dell'utente vincono.
+    """
+    if backend.kind not in ("cwrsync", "msys2"):
+        return []
+    sshdir = Path(home or os.environ.get("USERPROFILE") or Path.home()) / ".ssh"
+    try:
+        sshdir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return []
+    opts = ["-o", "UserKnownHostsFile=" + backend.local_path(str(sshdir / "known_hosts"))]
+    if not has_identity:
+        for name in WINDOWS_DEFAULT_KEYS:
+            if (sshdir / name).is_file():
+                opts += ["-i", backend.local_path(str(sshdir / name))]
+    return opts
+
+
 class SshContext:
     """Costruisce i comandi ssh/rsync per un profilo e gestisce multiplexing e password."""
 
@@ -696,6 +725,8 @@ class SshContext:
             opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={self._tmp}/cm-%C", "-o", "ControlPersist=120"]
         if p.extra_ssh.strip():
             opts += shlex.split(p.extra_ssh)
+        if IS_WINDOWS:
+            opts += windows_home_ssh_opts(self.backend, bool(p.identity))
         return opts
 
     def env(self) -> dict[str, str]:

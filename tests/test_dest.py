@@ -64,6 +64,7 @@ def test_windows_names_and_fs_tuning():
     assert core.fs_tuning("ext4", TransferOptions()) == ([], [])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="tabella dei mount POSIX")
 def test_detect_fs_and_find_mount(monkeypatch, tmp_path):
     table = [("/dev/sda1", "/", "ext4"), ("//nas.lan/Dati", str(tmp_path), "cifs"),
              ("filer:/export/backup", "/mnt/nfs", "nfs4")]
@@ -207,6 +208,7 @@ def test_rclone_obscure_roundtrip():
     assert ob and "s3gr3t0" not in ob
 
 
+@pytest.mark.skipif(not HAVE_RSYNC, reason="serve rsync")
 def test_plan_local_and_missing_nfs(env, monkeypatch):
     ctx, _src, tmp = env
     plan = dest.plan_destination(Destination(kind="local", path=str(tmp / "out")), ctx)
