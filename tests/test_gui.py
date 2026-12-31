@@ -35,6 +35,10 @@ def wait_until(cond, timeout=30.0):
 def win(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "config_dir", lambda: tmp_path / "cfg")
     monkeypatch.setattr(core, "log_dir", lambda: (tmp_path / "logs").mkdir(exist_ok=True) or tmp_path / "logs")
+    # la ricerca automatica di Nextcloud non deve dipendere da ciò che c'è sulla macchina dei test
+    monkeypatch.setattr(core, "NC_CONFIG_CANDIDATES", ("/non/esiste/config/config.php",))
+    monkeypatch.setattr(core, "NC_DATADIR_CANDIDATES", ("/non/esiste/data",))
+    monkeypatch.setattr(core, "ssh_config_hosts", lambda path=None: [])
     errors = []
     monkeypatch.setattr(gui.MainWindow, "error", lambda self, t, m: errors.append((t, m)))
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
@@ -145,3 +149,118 @@ def test_download_to_ssh_destination_and_rclone_test(win):
         assert wait_until(lambda: w.local_pane.form.info.text().startswith(("✔", "✖")), 30)
         assert w.local_pane.form.info.text().startswith("✔"), w.local_pane.form.info.text()
         assert (tmp / "rc").is_dir()
+
+
+def test_address_field_remembers_server_and_detects_nextcloud(win, monkeypatch):
+    w, dd, tmp, errors, _app = win
+    inst = tmp / "remote" / "www" / "nextcloud" / "config"
+    inst.mkdir(parents=True)
+    (inst / "config.php").write_text(f"<?php $CONFIG = array ('datadirectory' => '{dd}',);")
+    monkeypatch.setattr(core, "NC_CONFIG_CANDIDATES", (str(inst / "config.php"),))
+    assert not w.details.isVisible()  # i dettagli non servono per collegarsi
+    w.q_host.setText("ssh -p 2222 me@fakehost")  # comando incollato così com'è
+    w.connect_vm()
+    assert wait_until(lambda: w.ctx is not None), errors
+    assert (w.ctx.profile.user, w.ctx.profile.host, w.ctx.profile.port) == ("me", "fakehost", 2222)
+    # ricordato da solo, senza password, e proposto al prossimo avvio
+    saved = w.cfg.find_profile("me@fakehost:2222")
+    assert saved is not None and "password" not in saved.to_dict()
+    assert w.cfg.last_profile == "me@fakehost:2222" and w.q_host.text() == "me@fakehost:2222"
+    assert w.q_profile.findText("me@fakehost:2222") >= 0
+    # Nextcloud trovato da solo: avviso nel pannello, utenti pronti nella scheda, nessuna finestra
+    assert wait_until(lambda: w.remote_pane.banner.isVisible() and w.nc_users.count() == 1), errors
+    assert w.ctx.profile.nc_datadir == str(dd) and saved.nc_datadir == str(dd)
+    assert not errors
+    # cambiare indirizzo non si porta dietro i dettagli del server di prima
+    w.disconnect_vm()
+    assert not w.remote_pane.banner.isVisible()
+    w.q_host.setText("altro@fakehost2")
+    w.q_host.textEdited.emit("altro@fakehost2")
+    assert w.q_port.value() == 22 and w.nc_dir.text() == "" and w.nc_users.count() == 0
+    # riscrivere l'indirizzo noto riprende i suoi dettagli
+    w.q_host.setText("me@fakehost:2222")
+    prof = w._current_profile()
+    assert (prof.port, prof.user, prof.nc_datadir) == (2222, "me", str(dd))
+    assert len(w.cfg.profiles) == 1
+
+
+def test_sudo_is_offered_when_folder_is_protected(win, monkeypatch):
+    w, dd, _tmp, errors, _app = win
+    monkeypatch.setattr(core, "nc_autodetect", lambda ctx: (None, False))
+    w.q_host.setText("me@fakehost")
+    w.connect_vm()
+    assert wait_until(lambda: w.ctx is not None and w.remote_pane.model.rowCount() > 0), errors
+    real_list = core.list_dir
+
+    def protected(ctx, path, timeout=120):
+        if path.startswith(str(dd)) and not ctx.profile.use_sudo:
+            raise core.PermissionDenied("Permesso negato su " + path)
+        return real_list(ctx, path, timeout)
+
+    monkeypatch.setattr(core, "list_dir", protected)
+    w.ctx.profile.sudo_rsync = "rsync"  # il finto server non ha sudo: «sudo» è rsync stesso
+    asked = []
+    # sul server sudo chiede la password: errore con le istruzioni, nessuna domanda
+    monkeypatch.setattr(core, "sudo_available", lambda ctx: False)
+    monkeypatch.setattr(gui.MainWindow, "confirm", lambda self, t, m: asked.append(t) or True)
+    w.remote_pane.navigate(str(dd))
+    assert wait_until(lambda: errors), "atteso un errore"
+    assert "NOPASSWD" in errors[0][1] and not asked and not w.ctx.profile.use_sudo
+    errors.clear()
+    # sudo funziona: una domanda, poi la cartella si apre e la scelta resta salvata
+    monkeypatch.setattr(core, "sudo_available", lambda ctx: True)
+    w.remote_pane.navigate(str(dd))
+    assert wait_until(lambda: w.remote_pane.cwd == str(dd)), errors
+    assert asked == ["Cartella protetta"] and w.ctx.profile.use_sudo and w.q_sudo.isChecked()
+    assert w.cfg.find_profile("me@fakehost").use_sudo
+    assert "(sudo)" in w.conn_label.text() and not errors
+
+
+def test_password_is_asked_only_when_needed(win, monkeypatch):
+    w, _dd, _tmp, errors, _app = win
+    monkeypatch.setattr(core, "nc_autodetect", lambda ctx: (None, False))
+    real = core.test_connection
+    seen = []
+
+    def needs_password(ctx):
+        seen.append(ctx.profile.password)
+        if ctx.profile.password != "segreta":
+            raise core.AuthError("Permission denied (publickey,password)")
+        return real(ctx)
+
+    monkeypatch.setattr(core, "test_connection", needs_password)
+    prompts = []
+    monkeypatch.setattr(gui.MainWindow, "ask_password", lambda self, p: prompts.append(p) or "segreta")
+    w.q_host.setText("me@fakehost")
+    w.connect_vm()
+    assert wait_until(lambda: w.ctx is not None), errors
+    assert seen == ["", "segreta"] and len(prompts) == 1 and not errors
+    assert "password" not in w.cfg.find_profile("me@fakehost").to_dict()
+    assert "segreta" not in (core.AppConfig.path()).read_text(encoding="utf-8")
+    # se l'utente rinuncia, l'errore viene mostrato
+    w.disconnect_vm()
+    w.q_pass.clear()
+    monkeypatch.setattr(gui.MainWindow, "ask_password", lambda self, p: None)
+    w.connect_vm()
+    assert wait_until(lambda: errors)
+    assert w.ctx is None
+
+
+def test_queue_buttons_without_selection_and_auto_options(win):
+    w, dd, tmp, _errors, _app = win
+    w.cfg.auto_start = False
+    jobs = [core.TransferJob([str(dd / "alice")], str(tmp / d)) for d in ("a", "b")]
+    w.queue.model.add(jobs)
+    assert w._target_jobs(w.queue.pause) == jobs  # nessuna selezione: tutti
+    w.queue.pause(w._target_jobs(w.queue.pause))
+    assert [j.status for j in jobs] == ["paused", "paused"]
+    jobs[1].status = "cancelled"
+    assert w._target_jobs(w.queue.resume) == [jobs[0]]  # ciò che è stato annullato non riparte da solo
+    w.queue_view.selectRow(1)
+    assert w._target_jobs(w.queue.resume) == [jobs[1]]  # la selezione vince sempre
+    # regolazione automatica: i due controlli che governa sono bloccati finché è attiva
+    assert w.cfg.options.auto_tune and not w.opt_parallel.isEnabled() and not w.opt_compress.isEnabled()
+    w.network = "wan"
+    assert (w.effective_options().compress, w.effective_options().parallel) == (True, 2)
+    w.opt_auto.setChecked(False)
+    assert w.opt_parallel.isEnabled() and not w.effective_options().compress

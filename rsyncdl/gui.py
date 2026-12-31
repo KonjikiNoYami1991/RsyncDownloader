@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable, ClassVar
 
@@ -70,6 +71,7 @@ from PySide6.QtGui import (
     QPalette,
     QStandardItem,
     QStandardItemModel,
+    QTextDocumentFragment,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -427,7 +429,7 @@ class RemotePane(QFrame):
         self._head_icon = QLabel()
         self._head_icon.setPixmap(ICONS.get("server", "accent").pixmap(22, 22))
         head.addWidget(self._head_icon)
-        head.addWidget(title_label(_("Remoto (VM)")))
+        head.addWidget(title_label(_("Server")))
         self.badge = QLabel(_("non connesso"))
         self.badge.setObjectName("badge")
         head.addWidget(self.badge)
@@ -461,6 +463,23 @@ class RemotePane(QFrame):
         bar.addWidget(self.btn_nc)
         lay.addLayout(bar)
 
+        # avviso con azioni (es. «Nextcloud trovato»): compare solo quando il programma ha qualcosa da proporre
+        self.banner = QFrame()
+        self.banner.setObjectName("banner")
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(10, 6, 6, 6)
+        bl.setSpacing(6)
+        self.banner_text = QLabel()
+        self.banner_text.setWordWrap(True)
+        self.banner_text.setTextFormat(Qt.TextFormat.RichText)
+        bl.addWidget(self.banner_text, 1)
+        self._banner_buttons = QHBoxLayout()
+        self._banner_buttons.setSpacing(6)
+        bl.addLayout(self._banner_buttons)
+        bl.addWidget(tool_button("cancel", _("Chiudi l'avviso"), _("Nasconde questo avviso"), self.hide_banner))
+        self.banner.hide()
+        lay.addWidget(self.banner)
+
         self.model = QStandardItemModel(0, 4)
         self.model.setHorizontalHeaderLabels([_("Nome"), _("Dimensione"), _("Modificato"), _("Permessi")])
         self.proxy = RemoteProxy()
@@ -486,12 +505,12 @@ class RemotePane(QFrame):
              _("Invio o doppio clic per aprire una cartella. Trascina a destra, premi Ctrl+D o "
                "«Scarica» per scaricare. Menu contestuale: tasto destro o Maiusc+F10."))
         self.empty = QLabel(_(
-            "<h3>Nessuna VM collegata</h3>"
-            "<p>1. Inserisci host, utente e chiave SSH nella barra in alto<br>"
-            "(oppure apri <b>Gestione siti</b> con Ctrl+S)<br>"
-            "2. Se i file appartengono a <b>www-data</b> (Nextcloud) spunta <b>Usa sudo</b><br>"
-            "3. Premi <b>Connetti</b></p>"
-            "<p>Poi trascina file e cartelle verso destra per scaricarli con rsync.</p>"))
+            "<h3>Nessun server collegato</h3>"
+            "<p>Scrivi l'indirizzo nella barra in alto, per esempio <b>utente@192.168.1.10</b>,<br>"
+            "e premi <b>Invio</b>. I server già usati li trovi nell'elenco dello stesso campo.</p>"
+            "<p>Al resto pensa il programma: chiede la password solo se serve, propone sudo<br>"
+            "se una cartella è protetta e riconosce da solo Nextcloud.</p>"
+            "<p>Poi trascina file e cartelle verso destra per scaricarli.</p>"))
         self.empty.setObjectName("empty")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
@@ -519,6 +538,23 @@ class RemotePane(QFrame):
             self.model.removeRows(0, self.model.rowCount())
             self.entries = {}
             self.info.setText("")
+            self.hide_banner()
+
+    def show_banner(self, html: str, actions: Sequence[tuple[str, str, Callable[[], Any]]] = ()) -> None:
+        """Mostra un avviso sopra l'elenco, con pulsanti (testo, descrizione, azione)."""
+        while self._banner_buttons.count():
+            item = self._banner_buttons.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.banner_text.setText(html)
+        self.banner.setAccessibleName(self.banner_text.text())
+        for text, desc, fn in actions:
+            self._banner_buttons.addWidget(push_button(text, desc, fn))
+        self.banner.show()
+        announce(self.banner, QTextDocumentFragment.fromHtml(html).toPlainText())
+
+    def hide_banner(self) -> None:
+        self.banner.hide()
 
     def selected_entries(self) -> list[RemoteEntry]:
         rows = {self.proxy.mapToSource(i).row() for i in self.view.selectionModel().selectedRows(0)}
@@ -542,7 +578,23 @@ class RemotePane(QFrame):
         path = core.norm_remote_dir(path)
         self.busy.show()
         self.path.setEnabled(False)
-        run_bg(lambda: core.list_dir(ctx, path), lambda entries: self._loaded(path, entries), self._failed)
+
+        def work() -> list[RemoteEntry] | core.PermissionDenied:
+            try:
+                return core.list_dir(ctx, path)
+            except core.PermissionDenied as exc:
+                return exc  # non è un errore qualsiasi: si può proporre sudo
+
+        def done(res: list[RemoteEntry] | core.PermissionDenied) -> None:
+            if isinstance(res, core.PermissionDenied):
+                self.busy.hide()
+                self.path.setEnabled(True)
+                self.path.setText(self.cwd)
+                self.win.offer_sudo(str(res), lambda: self.navigate(path))
+            else:
+                self._loaded(path, res)
+
+        run_bg(work, done, self._failed)
 
     def _fill(self, entries: list[RemoteEntry]) -> None:
         self.model.removeRows(0, self.model.rowCount())
@@ -1289,7 +1341,7 @@ class QueueManager(QObject):
     def _schedule(self) -> None:
         if not self.active or not self.win.ctx:
             return
-        limit = max(1, self.win.cfg.options.parallel)
+        limit = max(1, self.win.effective_options().parallel)
         for j in self.model.jobs:
             if len(self.running) >= limit:
                 break
@@ -1302,7 +1354,7 @@ class QueueManager(QObject):
     def _launch(self, job: TransferJob) -> None:
         ctx = self.win.ctx
         assert ctx is not None
-        opts = TransferOptions.from_dict(self.win.cfg.options.to_dict())  # istantanea
+        opts = self.win.effective_options()  # istantanea
         self.running.add(job.id)
         job.status = "running"
         self.jobChanged.emit(job.id)
@@ -1662,6 +1714,9 @@ class MainWindow(QMainWindow):
         self.remote_home = ""
         self.maintenance_on = False
         self._space_warned: set[str] = set()
+        self.network = ""            # lan | wan | "": tipo di rete del server collegato
+        self._details_for = ""       # indirizzo a cui si riferiscono i campi dei dettagli
+        self._sudo_refused = False   # l'utente ha detto di no a sudo per questa connessione
         self._plans: list[dest_mod.DestinationPlan] = []
         self._anims: list[QPropertyAnimation] = []
         self.colors = theme.apply(QApplication.instance(), cfg.theme)  # type: ignore[arg-type]
@@ -1701,11 +1756,12 @@ class MainWindow(QMainWindow):
         panes.addWidget(self.local_pane)
         panes.setStretchFactor(0, 1)
         panes.setStretchFactor(2, 1)
+        panes.setSizes([4000, mid.sizeHint().width(), 4000])  # i due pannelli partono larghi uguali
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._build_queue_tab(), _("Coda trasferimenti"))
-        self.tabs.addTab(self._build_options_tab(), _("Opzioni rsync"))
+        self.tabs.addTab(self._build_options_tab(), _("Opzioni"))
         self.tabs.addTab(self._build_nc_tab(), "Nextcloud")
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -1801,17 +1857,24 @@ class MainWindow(QMainWindow):
     def _build_topbar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("topbar")
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(12, 8, 12, 8)
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(8)
+        lay = QHBoxLayout()
         lay.setSpacing(8)
+        outer.addLayout(lay)
+        # un solo campo: si scrive l'indirizzo oppure si sceglie un server già usato
         self.q_profile = QComboBox()
-        self.q_profile.setMinimumWidth(170)
+        self.q_profile.setEditable(True)
+        self.q_profile.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.q_profile.setMinimumWidth(280)
         self.q_profile.activated.connect(self._profile_chosen)
-        self.q_host = QLineEdit()
-        self.q_host.setPlaceholderText(_("host o IP"))
+        self.q_host = self.q_profile.lineEdit()
+        self.q_host.setPlaceholderText(_("utente@server, oppure scegli dall'elenco un server già usato"))
+        self.q_host.textEdited.connect(self._addr_edited)
         self.q_user = QLineEdit()
         self.q_user.setPlaceholderText(_("utente"))
-        self.q_user.setMaximumWidth(140)
+        self.q_user.setMaximumWidth(160)
         self.q_port = QSpinBox()
         self.q_port.setRange(1, 65535)
         self.q_port.setValue(22)
@@ -1821,33 +1884,68 @@ class MainWindow(QMainWindow):
         self.q_pass = QLineEdit()
         self.q_pass.setEchoMode(QLineEdit.EchoMode.Password)
         self.q_pass.setPlaceholderText(_("password (opzionale)"))
-        self.q_pass.setMaximumWidth(170)
+        self.q_pass.setMaximumWidth(190)
         self.q_sudo = QCheckBox(_("Usa s&udo"))
         a11y(self.q_sudo, _("Usa sudo"), _("Legge i file con 'sudo -n rsync' (serve per i dati Nextcloud di www-data)"))
         self.btn_sites = tool_button("sites", _("Gestione siti"), _("Gestione siti (Ctrl+S)"), self.open_site_manager)
-        self.btn_connect = push_button(_("Connetti"), _("Collegati alla VM (Invio in un campo della barra)"),
+        self.btn_details = QPushButton(_("&Dettagli"))
+        self.btn_details.setCheckable(True)
+        self.btn_details.setMinimumHeight(36)
+        ICONS.set(self.btn_details, "chevron-down")
+        a11y(self.btn_details, _("Dettagli"), _("Mostra o nasconde utente, porta, chiave, password e sudo. Di solito "
+                                                "non servono: bastano l'indirizzo e Invio."))
+        self.btn_details.toggled.connect(self._toggle_details)
+        self.btn_connect = push_button(_("Connetti"), _("Collegati al server (Invio nel campo dell'indirizzo)"),
                                        self.toggle_connection, "plug", primary=True)
         for e in (self.q_host, self.q_user, self.q_key, self.q_pass):
             e.returnPressed.connect(self.toggle_connection)
+        lab = QLabel(_("Se&rver"))
+        lab.setBuddy(self.q_profile)
+        a11y(self.q_profile, _("Server"),
+             _("Indirizzo del server: utente@server, utente@server:porta, oppure il comando ssh incollato. "
+               "Nell'elenco trovi i server già usati e quelli di ~/.ssh/config. Invio per collegarti."))
+        lay.addWidget(self.btn_sites)
+        lay.addWidget(lab)
+        lay.addWidget(self.q_profile, 1)
+        lay.addWidget(self.btn_details)
+        lay.addWidget(self.btn_connect)
+        # dettagli: nascosti finché non servono
+        self.details = QWidget()
+        dl = QHBoxLayout(self.details)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(8)
         fields = (
-            (_("S&ito"), self.q_profile, _("Siti salvati (Gestione siti, Ctrl+S)"), 0),
-            (_("&Host"), self.q_host, _("Nome o indirizzo IP della VM"), 2),
-            (_("U&tente"), self.q_user, _("Utente SSH"), 1),
+            (_("U&tente"), self.q_user, _("Utente SSH. Vuoto = quello scritto nell'indirizzo o in ~/.ssh/config"), 1),
             (_("P&orta"), self.q_port, _("Porta SSH"), 0),
             (_("C&hiave"), self.q_key, _("Chiave privata SSH. Vuoto = chiavi predefinite o ssh-agent"), 2),
-            (_("Pass&word"), self.q_pass, _("Password SSH: resta solo in memoria, non viene mai salvata. "
-                                            "Meglio le chiavi."), 1),
         )
-        lay.addWidget(self.btn_sites)
         for label, w, desc, stretch in fields:
-            lab = QLabel(label)
-            lab.setBuddy(w)
+            flab = QLabel(label)
+            flab.setBuddy(w)
             a11y(w, label.replace("&", ""), desc)
-            lay.addWidget(lab)
-            lay.addWidget(w, stretch)
-        lay.addWidget(self.q_sudo)
-        lay.addWidget(self.btn_connect)
+            dl.addWidget(flab)
+            dl.addWidget(w, stretch)
+        dl.addWidget(tool_button("folder-open", _("Scegli la chiave"), _("Scegli il file della chiave privata"),
+                                 self._browse_key))
+        plab = QLabel(_("Pass&word"))
+        plab.setBuddy(self.q_pass)
+        a11y(self.q_pass, _("Password"), _("Password SSH: resta solo in memoria, non viene mai salvata. Se serve "
+                                           "e non l'hai scritta, il programma la chiede da solo."))
+        dl.addWidget(plab)
+        dl.addWidget(self.q_pass, 1)
+        dl.addWidget(self.q_sudo)
+        self.details.hide()
+        outer.addWidget(self.details)
         return bar
+
+    def _toggle_details(self, on: bool) -> None:
+        self.details.setVisible(on)
+        ICONS.set(self.btn_details, "chevron-up" if on else "chevron-down")
+
+    def _browse_key(self) -> None:
+        fn, _filter = QFileDialog.getOpenFileName(self, _("Chiave privata SSH"), str(Path.home() / ".ssh"))
+        if fn:
+            self.q_key.setText(fn)
 
     def _build_queue_tab(self) -> QWidget:
         w = QWidget()
@@ -1857,15 +1955,20 @@ class MainWindow(QMainWindow):
         bar.setSpacing(6)
         bar.addWidget(push_button(_("Avvia coda"), _("Avvia i trasferimenti in coda"), self.queue.start, "play"))
         for text, desc, fn, ic in (
-            (_("Pausa"), _("Ferma i selezionati: riprendendo, rsync continua dai file parziali"), self.queue.pause,
-             "pause"),
-            (_("Riprendi"), _("Riprende (o ritenta) i selezionati"), self.queue.resume, "resume"),
-            (_("Annulla"), _("Annulla i selezionati (i file già scaricati restano)"), self.queue.cancel, "cancel"),
+            (_("Pausa"), _("Ferma i trasferimenti selezionati, o tutti se non ne hai selezionato nessuno: "
+                           "riprendendo si continua dai file parziali"), self.queue.pause, "pause"),
+            (_("Riprendi"), _("Riprende o ritenta i selezionati; senza selezione, tutti quelli in pausa o falliti"),
+             self.queue.resume, "resume"),
+            (_("Annulla"), _("Annulla i selezionati, o tutti se non ne hai selezionato nessuno (i file già "
+                             "scaricati restano)"), self.queue.cancel, "cancel"),
         ):
-            bar.addWidget(push_button(text, desc, lambda f=fn: f(self._selected_jobs()), ic))
+            bar.addWidget(push_button(text, desc, lambda f=fn: f(self._target_jobs(f)), ic))
         bar.addWidget(push_button(_("Rimuovi conclusi"), _("Toglie dalla lista i trasferimenti completati o annullati"),
                                   lambda: self.queue.model.remove_where(lambda j: j.status in ("done", "cancelled")),
                                   "clear"))
+        bar.addWidget(push_button(_("Apri cartella"), _("Apre la cartella in cui sono arrivati i file dell'elemento "
+                                                        "selezionato (o dell'ultimo scaricato)"),
+                                  self._open_job_folder, "folder-open"))
         bar.addWidget(push_button(_("Apri log"), _("Apre il log rsync dell'elemento selezionato (elenco completo dei "
                                                    "file copiati)"), self._open_job_log, "log"))
         bar.addStretch(1)
@@ -1890,7 +1993,8 @@ class MainWindow(QMainWindow):
             self.queue_view.setColumnWidth(col, width)
         self.queue_view.activated.connect(lambda _i: self._open_job_log())
         a11y(self.queue_view, _("Coda trasferimenti"),
-             _("Elenco dei download. Seleziona una riga e usa Pausa, Riprendi o Annulla; Invio apre il log."))
+             _("Elenco dei download. Pausa, Riprendi e Annulla agiscono sulle righe selezionate, o su tutte se "
+               "non ce n'è nessuna selezionata; Invio apre il log."))
         self.queue_empty = QLabel(_("La coda è vuota.\nSeleziona file o cartelle nel pannello remoto a sinistra e "
                                     "trascinali a destra, oppure premi Ctrl+D."))
         self.queue_empty.setObjectName("empty")
@@ -1904,14 +2008,28 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.queue_stack, 1)
         return w
 
+    # opzioni che stanno sotto «Opzioni avanzate»: se una è stata cambiata, la sezione si apre da sola
+    ADVANCED_OPTS = ("parallel", "split_dirs", "compress", "full_scan", "append_verify", "whole_file", "preallocate",
+                     "resume_large", "resume_threshold_mb", "checksum", "preserve", "acls_xattrs", "retries",
+                     "retry_wait", "timeout", "excludes", "extra_args")
+
     def _build_options_tab(self) -> QWidget:
         o = self.cfg.options
         inner = QWidget()
-        grid = QGridLayout(inner)
+        page = QVBoxLayout(inner)
+        page.setContentsMargins(4, 8, 4, 4)
+        page.setSpacing(10)
+        basic = QFormLayout()
+        basic.setVerticalSpacing(8)
+        page.addLayout(basic)
+        adv = QWidget()
+        grid = QGridLayout(adv)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(28)
         col1, col2 = QFormLayout(), QFormLayout()
-        for f in (col1, col2):
+        for f in (col1, col2, basic):
             f.setVerticalSpacing(8)
+            f.setHorizontalSpacing(12)
         grid.addLayout(col1, 0, 0)
         grid.addLayout(col2, 0, 1)
 
@@ -1923,7 +2041,8 @@ class MainWindow(QMainWindow):
             form.addRow(cb)
             return cb
 
-        def spin(label: str, attr: str, lo: int, hi: int, desc: str, form: QFormLayout, suffix: str = "") -> None:
+        def spin(label: str, attr: str, lo: int, hi: int, desc: str, form: QFormLayout,
+                 suffix: str = "") -> QSpinBox:
             sb = QSpinBox()
             sb.setRange(lo, hi)
             sb.setValue(int(getattr(o, attr)))
@@ -1931,22 +2050,57 @@ class MainWindow(QMainWindow):
             sb.setMaximumWidth(150)
             sb.valueChanged.connect(lambda v: self._set_opt(attr, v))
             form_row(form, label, sb, desc)
+            return sb
 
-        spin(_("&Trasferimenti simultanei"), "parallel", 1, 16,
-             _("Quanti rsync insieme. Su LAN veloce 3-4 sfruttano più core per la cifratura SSH. Con una sola "
-               "cartella grande attiva anche «Dividi le cartelle»."), col1)
-        check(_("&Dividi le cartelle in sottocartelle parallele"), "split_dirs",
-              _("Ogni sottocartella diventa un trasferimento a sé (più grandi prima), così i rsync simultanei "
-                "lavorano davvero in parallelo"), col1)
+        # -- l'essenziale ------------------------------------------------------ #
+        self.opt_auto = check(_("Scegli da solo &compressione e trasferimenti simultanei (consigliato)"), "auto_tune",
+                              _("Il programma guarda se il server è in rete locale o oltre Internet/VPN e regola "
+                                "da solo compressione e numero di trasferimenti simultanei. Togli la spunta per "
+                                "deciderli a mano nelle opzioni avanzate."), basic)
+        self.auto_note = muted_label(_("Dopo la connessione qui leggi cosa è stato scelto."))
+        basic.addRow(self.auto_note)
         bw = QLineEdit(o.bwlimit)
         bw.setPlaceholderText(_("nessun limite"))
         bw.setMaximumWidth(220)
         bw.editingFinished.connect(lambda: self._set_bw(bw))
-        form_row(col1, _("&Limite di banda"), bw,
+        form_row(basic, _("&Limite di banda"), bw,
                  _("Limite di banda per ogni rsync: numero in KiB/s o con suffisso K/M/G (es. 20M). Utile per non "
                    "saturare la rete o il disco della VM in produzione"))
-        check(_("&Compressione (zstd/lz4 se disponibili)"), "compress",
-              _("Utile solo su linee lente (VPN, Internet). In LAN rallenta; foto e video non si comprimono"), col1)
+        check(_("&Verifica a checksum al termine"), "verify_after",
+              _("Dopo la copia rilegge tutto su entrambi i lati e segnala i file diversi (sola lettura)"), basic)
+        check(_("P&rova (non scrive nulla)"), "dry_run", _("--dry-run: mostra cosa verrebbe copiato"), basic)
+        defaults = TransferOptions()
+        changed = any(getattr(o, k) != getattr(defaults, k) for k in self.ADVANCED_OPTS)
+        self.btn_advanced = QPushButton(_("Opzioni &avanzate"))
+        self.btn_advanced.setCheckable(True)
+        self.btn_advanced.setMinimumHeight(36)
+        ICONS.set(self.btn_advanced, "chevron-down")
+        a11y(self.btn_advanced, _("Opzioni avanzate"),
+             _("Mostra o nasconde le opzioni tecniche di rsync. I valori predefiniti vanno bene quasi sempre."))
+
+        def toggle_advanced(on: bool) -> None:
+            adv.setVisible(on)
+            ICONS.set(self.btn_advanced, "chevron-up" if on else "chevron-down")
+
+        self.btn_advanced.toggled.connect(toggle_advanced)
+        row = QHBoxLayout()
+        row.addWidget(self.btn_advanced)
+        row.addStretch(1)
+        page.addLayout(row)
+        page.addWidget(adv)
+        page.addStretch(1)
+
+        # -- avanzate ---------------------------------------------------------- #
+        self.opt_parallel = spin(
+            _("&Trasferimenti simultanei"), "parallel", 1, 16,
+            _("Quanti rsync insieme. Su LAN veloce 3-4 sfruttano più core per la cifratura SSH. Con una sola "
+              "cartella grande attiva anche «Dividi le cartelle»."), col1)
+        check(_("&Dividi le cartelle in sottocartelle parallele"), "split_dirs",
+              _("Ogni sottocartella diventa un trasferimento a sé (più grandi prima), così i rsync simultanei "
+                "lavorano davvero in parallelo"), col1)
+        self.opt_compress = check(
+            _("&Compressione (zstd/lz4 se disponibili)"), "compress",
+            _("Utile solo su linee lente (VPN, Internet). In LAN rallenta; foto e video non si comprimono"), col1)
         check(_("Scansione completa prima di copiare (% &precisa)"), "full_scan",
               _("--no-inc-recursive: la percentuale è precisa ma l'avvio è più lento con milioni di file"), col1)
         check(_("Ripresa &accodando ai file parziali"), "append_verify",
@@ -1960,15 +2114,12 @@ class MainWindow(QMainWindow):
                 "interrotto riparte dal punto raggiunto invece che da capo"), col1)
         spin(_("Soglia dei file grandi"), "resume_threshold_mb", 1, 102400,
              _("Da questa dimensione un file usa la ripresa; i più piccoli li copia rclone"), col1, " MiB")
-        check(_("&Verifica a checksum al termine"), "verify_after",
-              _("Dopo la copia rilegge tutto su entrambi i lati e segnala i file diversi (sola lettura)"), col2)
         check(_("Decidi cosa copiare con c&hecksum"), "checksum",
               _("--checksum: confronta il contenuto invece di data+dimensione. Molto più lento"), col2)
         check(_("Conserva permessi e proprietari (-a)"), "preserve",
               _("Di solito non serve per un recupero: i file diventano tuoi con permessi standard"), col2)
         check(_("Conserva ACL e attributi estesi"), "acls_xattrs",
               _("-A -X: solo tra filesystem Linux che li supportano"), col2)
-        check(_("P&rova (non scrive nulla)"), "dry_run", _("--dry-run: mostra cosa verrebbe copiato"), col2)
         spin(_("Tentati&vi in caso di errore"), "retries", 0, 100,
              _("Quante volte riprovare dopo rete caduta, timeout o SSH interrotto"), col2)
         spin(_("Attesa iniziale tra i tentativi"), "retry_wait", 1, 600,
@@ -1994,12 +2145,31 @@ class MainWindow(QMainWindow):
         a11y(extra, _("Opzioni aggiuntive"), _("Aggiunte in fondo al comando rsync, es. --max-size=10G"))
         grid.addWidget(lab2, 1, 1)
         grid.addWidget(extra, 2, 1, Qt.AlignmentFlag.AlignTop)
-        grid.setRowStretch(3, 1)
+        adv.setVisible(changed)
+        self.btn_advanced.setChecked(changed)
+        self.opt_auto.toggled.connect(lambda _v: self._update_auto_note())
+        self._update_auto_note()
         sa = QScrollArea()
         sa.setWidgetResizable(True)
         sa.setWidget(inner)
         sa.setFrameShape(QFrame.Shape.NoFrame)
         return sa
+
+    def _update_auto_note(self) -> None:
+        """Dice cosa ha scelto la regolazione automatica e blocca i due controlli che governa."""
+        auto = self.cfg.options.auto_tune
+        for w in (self.opt_parallel, self.opt_compress):
+            w.setEnabled(not auto)
+        if not auto:
+            self.auto_note.setText(_("Compressione e trasferimenti simultanei si decidono nelle opzioni avanzate."))
+        elif self.ctx:
+            self.auto_note.setText(core.describe_auto(self.network))
+        else:
+            self.auto_note.setText(_("Dopo la connessione qui leggi cosa è stato scelto."))
+
+    def effective_options(self) -> TransferOptions:
+        """Le opzioni davvero usate per i trasferimenti (con la regolazione automatica applicata)."""
+        return core.effective_options(self.cfg.options, self.network)
 
     def _build_nc_tab(self) -> QWidget:
         o = self.cfg.options
@@ -2092,8 +2262,8 @@ class MainWindow(QMainWindow):
         sc("Alt+3", self.queue_view.setFocus)
 
     def _tab_order(self) -> None:
-        order = [self.btn_sites, self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_pass,
-                 self.q_sudo, self.btn_connect, self.remote_pane.btn_up, self.remote_pane.btn_home,
+        order = [self.btn_sites, self.q_profile, self.btn_details, self.btn_connect, self.q_user, self.q_port,
+                 self.q_key, self.q_pass, self.q_sudo, self.remote_pane.btn_up, self.remote_pane.btn_home,
                  self.remote_pane.btn_refresh, self.remote_pane.path, self.remote_pane.btn_nc,
                  self.remote_pane.view, self.btn_dl, self.local_pane.btn_up, self.local_pane.path,
                  self.local_pane.view, self.tabs]
@@ -2186,51 +2356,117 @@ class MainWindow(QMainWindow):
         self.cfg.animations = on
         self.save_config()
 
-    def reload_profiles(self) -> None:
-        cur = self.q_profile.currentText()
+    def reload_profiles(self, load: bool = True) -> None:
+        cur = self.q_host.text().strip() or self.cfg.last_profile
         self.q_profile.blockSignals(True)
         self.q_profile.clear()
-        self.q_profile.addItem(_("(connessione rapida)"))
+        known = set()
         for p in self.cfg.profiles:
             self.q_profile.addItem(ICONS.get("server"), p.name)
-        idx = self.q_profile.findText(cur or self.cfg.last_profile)
-        self.q_profile.setCurrentIndex(max(0, idx))
+            known |= {p.name, p.host}
+        for alias in core.ssh_config_hosts():
+            if alias not in known:
+                self.q_profile.addItem(ICONS.get("link", "muted"), alias)
+                self.q_profile.setItemData(self.q_profile.count() - 1, _("Da ~/.ssh/config"),
+                                           Qt.ItemDataRole.ToolTipRole)
+        self.q_profile.setCurrentIndex(-1)
+        self.q_profile.setEditText(cur)
         self.q_profile.blockSignals(False)
-        if idx > 0:
-            self._profile_chosen(idx)
+        p = self.cfg.find_profile(cur)
+        if p and load:
+            self._load_profile(p)
 
     def _profile_chosen(self, idx: int) -> None:
-        if idx <= 0:
+        if idx < 0:
             return
-        p = self.cfg.find_profile(self.q_profile.itemText(idx))
+        name = self.q_profile.itemText(idx)
+        p = self.cfg.find_profile(name)
         if p:
-            self.q_host.setText(p.host)
-            self.q_user.setText(p.user)
-            self.q_port.setValue(int(p.port or 22))
-            self.q_key.setText(p.identity)
-            self.q_sudo.setChecked(p.use_sudo)
-            self.nc_dir.setText(p.nc_datadir)
-            self.nc_occ.setText(p.nc_occ)
+            self._load_profile(p)
+        elif self._details_for != name:
+            self._reset_details()
+            self._details_for = name
+
+    def _load_profile(self, p: Profile) -> None:
+        self.q_user.setText(p.user)
+        self.q_port.setValue(int(p.port or 22))
+        self.q_key.setText(p.identity)
+        self.q_sudo.setChecked(p.use_sudo)
+        self.q_pass.clear()
+        self.nc_dir.setText(p.nc_datadir)
+        self.nc_occ.setText(p.nc_occ)
+        self._details_for = p.name
+
+    def _reset_details(self) -> None:
+        """Toglie dai dettagli ciò che apparteneva a un altro server."""
+        self.q_user.clear()
+        self.q_port.setValue(22)
+        self.q_key.clear()
+        self.q_pass.clear()
+        self.q_sudo.setChecked(False)
+        self.nc_dir.clear()
+        self.nc_occ.clear()
+        self.nc_users.clear()
+
+    def _addr_edited(self, text: str) -> None:
+        if self._details_for and text.strip() != self._details_for:
+            self._details_for = ""
+            self._reset_details()
 
     def _current_profile(self) -> Profile:
-        base = self.cfg.find_profile(self.q_profile.currentText()) if self.q_profile.currentIndex() > 0 else None
-        p = Profile.from_dict(base.to_dict()) if base else Profile()
-        p.host = self.q_host.text().strip()
+        text = self.q_host.text().strip()
+        base = self.cfg.find_profile(text)
+        start = ""
+        if not base:
+            a = core.parse_address(text)
+            if a.user:
+                self.q_user.setText(a.user)
+            if a.port:
+                self.q_port.setValue(a.port)
+            if a.identity:
+                self.q_key.setText(a.identity)
+            start = a.path
+            # lo stesso server scritto in un altro modo (es. il comando ssh incollato) è già noto?
+            base = self.cfg.find_profile(core.address_label(self.q_user.text(), a.host, self.q_port.value()))
+            host = a.host
+        if base and self._details_for != base.name:
+            self._load_profile(base)
+        p = Profile.from_dict(base.to_dict()) if base else Profile(host=host)
         p.user = self.q_user.text().strip()
         p.port = self.q_port.value()
         p.identity = self.q_key.text().strip()
         p.use_sudo = self.q_sudo.isChecked()
         p.password = self.q_pass.text()
+        if start:
+            p.remote_start = start
         if self.nc_dir.text().strip():
             p.nc_datadir = self.nc_dir.text().strip()
         if self.nc_occ.text().strip():
             p.nc_occ = self.nc_occ.text().strip()
-        p.name = p.name or p.host
+        p.name = p.name or core.address_label(p.user, p.host, p.port)
         return p
 
     def _selected_jobs(self) -> list[TransferJob]:
         rows = sorted({i.row() for i in self.queue_view.selectionModel().selectedRows()})
         return [self.queue.model.jobs[r] for r in rows if r < len(self.queue.model.jobs)]
+
+    def _target_jobs(self, action: Callable[..., Any] | None = None) -> list[TransferJob]:
+        """I lavori su cui agisce un pulsante della coda: i selezionati, altrimenti tutti."""
+        jobs = self._selected_jobs()
+        if jobs:
+            return jobs
+        jobs = list(self.queue.model.jobs)
+        if action == self.queue.resume:  # senza selezione non si fa ripartire ciò che è stato annullato
+            jobs = [j for j in jobs if j.status in ("paused", "failed")]
+        return jobs
+
+    def _open_job_folder(self) -> None:
+        jobs = self._selected_jobs() or list(reversed(self.queue.model.jobs))
+        for j in jobs:
+            if j.engine == "rsync" and os.path.isdir(j.dest_dir):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(j.dest_dir))
+                return
+        self.status(_("Nessuna cartella locale da aprire per questo elemento."))
 
     def _open_job_log(self) -> None:
         jobs = self._selected_jobs()
@@ -2281,7 +2517,7 @@ class MainWindow(QMainWindow):
         d = SiteManager(self)
         if d.exec() == QDialog.DialogCode.Accepted and d.chosen:
             idx = self.q_profile.findText(d.chosen.name)
-            if idx > 0:
+            if idx >= 0:
                 self.q_profile.setCurrentIndex(idx)
                 self._profile_chosen(idx)
             if self.ctx:
@@ -2299,48 +2535,150 @@ class MainWindow(QMainWindow):
         self.btn_connect.setAccessibleName(self.btn_connect.text())
         ICONS.set(self.btn_connect, "power" if connected else "plug", "accent_text")
 
+    def ask_password(self, prompt: str) -> str | None:
+        """Chiede la password SSH; None se l'utente rinuncia."""
+        text, ok = QInputDialog.getText(self, _("Password"), prompt, QLineEdit.EchoMode.Password)
+        return text if ok and text else None
+
+    def confirm(self, title: str, text: str) -> bool:
+        return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
+
     def connect_vm(self) -> None:
         if self.backend is None:
             self.error(_("rsync non disponibile"), core.backend_help())
             return
-        prof = self._current_profile()
         try:
+            prof = self._current_profile()
             prof.validate()
             ctx = SshContext(prof, self.backend)
         except RsyncDlError as exc:
             self.error(_("Connessione"), str(exc))
             return
+        self._details_for = self.q_host.text().strip()
+        self._sudo_refused = False
         self.btn_connect.setEnabled(False)
         self.btn_connect.setText(_("Connessione…"))
         self.conn_label.setText("… " + prof.host)
         self.remote_pane.busy.show()
 
-        def ok(info: core.ConnectionInfo) -> None:
-            self.ctx = ctx
-            self.remote_home = info.home or "/"
-            self.btn_connect.setEnabled(True)
-            self._set_connect_button(True)
-            label = prof.userhost + (" (sudo)" if prof.use_sudo else "")
-            self.conn_label.setText("● " + label)
-            self.log(_("Connesso a {host}. rsync remoto: {ver}", host=prof.userhost, ver=info.remote_rsync))
-            self.status(_("Connesso a {host}", host=prof.userhost))
-            self.cfg.last_profile = self.q_profile.currentText() if self.q_profile.currentIndex() > 0 else ""
-            self.save_config()
-            for w in (self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_pass, self.q_sudo):
-                w.setEnabled(False)
-            self.remote_pane.set_connected(True, label)
-            self.remote_pane.navigate(prof.remote_start or prof.nc_datadir or self.remote_home)
-            self.remote_pane.view.setFocus()
-
-        def fail(msg: str) -> None:
+        def reset() -> None:
             ctx.close()
             self.btn_connect.setEnabled(True)
             self._set_connect_button(False)
             self.conn_label.setText("○ " + _("Non connesso"))
             self.remote_pane.busy.hide()
+
+        def work() -> core.ConnectionInfo | core.AuthError:
+            try:
+                return core.test_connection(ctx)
+            except core.AuthError as exc:
+                return exc  # chiave o password rifiutate: si può chiedere la password e riprovare
+
+        def ok(info: core.ConnectionInfo | core.AuthError) -> None:
+            if isinstance(info, core.AuthError):
+                reset()
+                if self.backend and self.backend.supports_password:
+                    prompt = _("Il server non ha accettato la chiave SSH.") if not prof.password \
+                        else _("Password non accettata.")
+                    pw = self.ask_password(prompt + " " + _("Password di {user}:", user=prof.userhost))
+                    if pw:
+                        self.q_pass.setText(pw)
+                        self.connect_vm()
+                        return
+                self.error(_("Connessione non riuscita"), str(info))
+                return
+            self.ctx = ctx
+            self.network = info.network
+            self.remote_home = info.home or "/"
+            self.btn_connect.setEnabled(True)
+            self._set_connect_button(True)
+            self.log(_("Connesso a {host}. rsync remoto: {ver}", host=prof.userhost, ver=info.remote_rsync))
+            self.status(_("Connesso a {host}", host=prof.userhost))
+            if self.cfg.options.auto_tune:
+                self.log(core.describe_auto(self.network))
+            self._update_auto_note()
+            if self.cfg.remember_sites and not self.cfg.find_profile(prof.name):
+                self.cfg.profiles.append(Profile.from_dict(prof.to_dict()))  # mai la password
+                self.log(_("Server ricordato come «{name}»: la prossima volta lo trovi nell'elenco.",
+                           name=prof.name))
+            if self.cfg.find_profile(prof.name):
+                self.cfg.last_profile = prof.name
+                self.q_host.setText(prof.name)
+                self._details_for = prof.name
+                self.reload_profiles(load=False)
+            else:
+                self.cfg.last_profile = ""
+            self.save_config()
+            for w in (self.q_profile, self.q_user, self.q_port, self.q_key, self.q_pass, self.q_sudo):
+                w.setEnabled(False)
+            self._show_connected()
+            self.remote_pane.navigate(prof.remote_start or prof.nc_datadir or self.remote_home)
+            self.remote_pane.view.setFocus()
+            self._nc_autodetect()
+
+        def fail(msg: str) -> None:
+            reset()
             self.error(_("Connessione non riuscita"), msg)
 
-        run_bg(lambda: core.test_connection(ctx), ok, fail)
+        run_bg(work, ok, fail)
+
+    def _show_connected(self) -> None:
+        if not self.ctx:
+            return
+        prof = self.ctx.profile
+        label = prof.userhost + (" (sudo)" if prof.use_sudo else "")
+        self.conn_label.setText("● " + label)
+        self.remote_pane.set_connected(True, label)
+
+    # -- sudo proposto quando serve ------------------------------------------ #
+    def offer_sudo(self, msg: str, retry: Callable[[], Any]) -> None:
+        """Una cartella non è leggibile: se sul server sudo funziona, propone di usarlo e riprova."""
+        ctx = self.ctx
+        title = _("Impossibile aprire la cartella remota")
+        if not ctx or ctx.profile.use_sudo or self._sudo_refused:
+            self.error(title, msg)
+            return
+        self.status(_("Cartella protetta: controllo se sul server si può usare sudo…"), 0)
+
+        def done(ok: bool) -> None:
+            if self.ctx is not ctx:
+                return
+            self.statusBar().clearMessage()
+            if not ok:
+                self.error(title, msg.split("\n\n" + _("Dettagli:"))[0] + "\n\n" + _(
+                    "Ho provato anche con sudo, ma sul server «sudo -n rsync» chiede la password. Per "
+                    "permetterlo, sul server esegui «sudo visudo -f /etc/sudoers.d/rsyncdl» e aggiungi la riga:\n"
+                    "{user} ALL=(root) NOPASSWD: /usr/bin/rsync", user=ctx.profile.user or _("tuoutente")))
+                return
+            if not self.confirm(_("Cartella protetta"), _(
+                    "Questa cartella si può leggere solo come amministratore, e su questo server sudo funziona "
+                    "senza password.\n\nVuoi che il programma legga i file con sudo? La scelta viene ricordata "
+                    "per questo server; il programma non modifica e non cancella mai nulla sul server.")):
+                self._sudo_refused = True
+                self.status(_("Va bene: niente sudo per questa connessione."))
+                return
+            self.enable_sudo()
+            retry()
+            if not ctx.profile.nc_datadir:
+                self._nc_autodetect()  # con sudo si può finalmente leggere config.php
+
+        run_bg(lambda: core.sudo_available(ctx), done, lambda m: self.error(title, msg))
+
+    def enable_sudo(self) -> None:
+        ctx = self.ctx
+        if not ctx:
+            return
+        ctx.profile.use_sudo = True
+        self.q_sudo.setChecked(True)
+        saved = self.cfg.find_profile(ctx.profile.name)
+        if saved:
+            saved.use_sudo = True
+            self.save_config()
+        label = ctx.profile.userhost + " (sudo)"
+        self.conn_label.setText("● " + label)
+        self.remote_pane.badge.setText(label)
+        self.log(_("Da ora i file di questo server si leggono con sudo."))
+        self.status(_("Da ora i file di questo server si leggono con sudo."))
 
     def disconnect_vm(self) -> None:
         if self.queue.busy():
@@ -2356,7 +2694,9 @@ class MainWindow(QMainWindow):
         self.remote_pane.set_connected(False)
         self._set_connect_button(False)
         self.conn_label.setText("○ " + _("Non connesso"))
-        for w in (self.q_profile, self.q_host, self.q_user, self.q_port, self.q_key, self.q_sudo):
+        self.network = ""
+        self._update_auto_note()
+        for w in (self.q_profile, self.q_user, self.q_port, self.q_key, self.q_sudo):
             w.setEnabled(True)
         self.q_pass.setEnabled(bool(self.backend and self.backend.supports_password))
         self.log(_("Disconnesso."))
@@ -2385,7 +2725,7 @@ class MainWindow(QMainWindow):
     def _download_local(self, items: list[tuple[str, bool, int | None]], dest: str) -> None:
         ctx = self.ctx
         assert ctx is not None
-        opts = self.cfg.options
+        opts = self.effective_options()
         for p, is_dir, size in items:
             if is_dir and opts.split_dirs and opts.parallel > 1:
                 self.log(_("Divido {path} in sottocartelle…", path=p))
@@ -2400,7 +2740,7 @@ class MainWindow(QMainWindow):
     def _download_to_destination(self, items: list[tuple[str, bool, int | None]], d: dest_mod.Destination) -> None:
         ctx = self.ctx
         assert ctx is not None
-        opts = TransferOptions.from_dict(self.cfg.options.to_dict())
+        opts = self.effective_options()
         self.log(_("Preparo la destinazione {dest}…", dest=d.label()))
 
         def work() -> tuple[dest_mod.DestinationPlan, list[tuple[list[TransferJob], bool]]]:
@@ -2564,6 +2904,89 @@ class MainWindow(QMainWindow):
                 QApplication.alert(self)
 
     # -- Nextcloud --------------------------------------------------------- #
+    def _nc_apply(self, ctx: SshContext, info: core.NextcloudInfo, quiet: bool = False) -> None:
+        """Riporta nell'interfaccia ciò che si è scoperto di Nextcloud (quiet = trovato da solo)."""
+        ctx.profile.nc_datadir = info.datadir
+        self.nc_dir.setText(info.datadir)
+        self.nc_users.clear()
+        for u in info.users:
+            it = QListWidgetItem(ICONS.get("folder", "accent"), u)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked)
+            self.nc_users.addItem(it)
+        self.nc_group.setEnabled(info.has_groupfolders)
+        self.nc_group.setChecked(info.has_groupfolders)
+        warn_prefix = _("ATTENZIONE")
+        notes = "<br>".join(f"<span style='color:{self.colors['err']}'><b>⚠ {n}</b></span>"
+                            if n.startswith(warn_prefix) else n for n in info.notes)
+        self.nc_notes.setText(_("Data directory: <b>{path}</b> - {n} utenti", path=info.datadir,
+                                n=len(info.users)) + "<br>" + notes)
+        self.remote_pane.btn_nc.setEnabled(True)
+        self.status(_("Nextcloud: {n} utenti trovati", n=len(info.users)))
+        prof = self.cfg.find_profile(ctx.profile.name)
+        if prof and prof.nc_datadir != info.datadir:
+            prof.nc_datadir = info.datadir
+            self.save_config()
+        warning = next((n for n in info.notes if n.startswith(warn_prefix)), "")
+        if quiet:
+            self.log(_("Nextcloud trovato: {n} utenti in {path}", n=len(info.users), path=info.datadir))
+            html = _("<b>Nextcloud trovato</b>: {n} utenti in {path}. Anteprime e cache verranno saltate.",
+                     n=len(info.users), path=info.datadir)
+            if warning:
+                html += f"<br><span style='color:{self.colors['err']}'><b>⚠ {warning}</b></span>"
+            self.remote_pane.show_banner(html, (
+                (_("Apri i dati"), _("Apre la data directory di Nextcloud nel pannello del server"),
+                 self.remote_pane.go_nc),
+                (_("Scegli gli utenti…"), _("Apre la scheda Nextcloud per scegliere quali utenti scaricare"),
+                 lambda: self.tabs.setCurrentIndex(2)),
+            ))
+        elif info.encryption_suspected:
+            self.error(_("Nextcloud: cifratura lato server"), warning)
+
+    def _nc_autodetect(self) -> None:
+        """Dopo la connessione cerca Nextcloud da solo, senza finestre e senza errori."""
+        ctx = self.ctx
+        if not ctx:
+            return
+
+        def done(res: tuple[core.NextcloudInfo | None, bool]) -> None:
+            if self.ctx is not ctx:
+                return
+            info, needs_sudo = res
+            if info:
+                # se nel frattempo la data directory è stata indicata o rilevata a mano, vince quella
+                if ctx.profile.nc_datadir in ("", info.datadir):
+                    self._nc_apply(ctx, info, quiet=True)
+            elif needs_sudo and not self._sudo_refused:
+                self.remote_pane.show_banner(
+                    _("Su questo server sembra esserci <b>Nextcloud</b>, ma i suoi dati si leggono solo con sudo."),
+                    ((_("Usa sudo"), _("Controlla che sudo funzioni senza password e lo usa per leggere i file"),
+                      self._nc_use_sudo),))
+
+        run_bg(lambda: core.nc_autodetect(ctx), done, lambda _m: None)
+
+    def _nc_use_sudo(self) -> None:
+        ctx = self.ctx
+        if not ctx:
+            return
+        self.status(_("Cartella protetta: controllo se sul server si può usare sudo…"), 0)
+
+        def done(ok: bool) -> None:
+            if self.ctx is not ctx:
+                return
+            self.statusBar().clearMessage()
+            if not ok:
+                self.error("Nextcloud", _(
+                    "Ho provato anche con sudo, ma sul server «sudo -n rsync» chiede la password. Per "
+                    "permetterlo, sul server esegui «sudo visudo -f /etc/sudoers.d/rsyncdl» e aggiungi la riga:\n"
+                    "{user} ALL=(root) NOPASSWD: /usr/bin/rsync", user=ctx.profile.user or _("tuoutente")))
+                return
+            self.remote_pane.hide_banner()
+            self.enable_sudo()
+            self._nc_autodetect()
+
+        run_bg(lambda: core.sudo_available(ctx), done, lambda m: self.error("Nextcloud", m))
+
     def nc_detect(self) -> None:
         ctx = self.ctx
         if not ctx:
@@ -2571,38 +2994,12 @@ class MainWindow(QMainWindow):
             return
         self.nc_notes.setText(_("Ricerca in corso…"))
 
-        def done(info: core.NextcloudInfo) -> None:
-            ctx.profile.nc_datadir = info.datadir
-            self.nc_dir.setText(info.datadir)
-            self.nc_users.clear()
-            for u in info.users:
-                it = QListWidgetItem(ICONS.get("folder", "accent"), u)
-                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                it.setCheckState(Qt.CheckState.Checked)
-                self.nc_users.addItem(it)
-            self.nc_group.setEnabled(info.has_groupfolders)
-            self.nc_group.setChecked(info.has_groupfolders)
-            warn_prefix = _("ATTENZIONE")
-            notes = "<br>".join(f"<span style='color:{self.colors['err']}'><b>⚠ {n}</b></span>"
-                                if n.startswith(warn_prefix) else n for n in info.notes)
-            self.nc_notes.setText(_("Data directory: <b>{path}</b> - {n} utenti", path=info.datadir,
-                                    n=len(info.users)) + "<br>" + notes)
-            self.remote_pane.btn_nc.setEnabled(True)
-            self.status(_("Nextcloud: {n} utenti trovati", n=len(info.users)))
-            prof = self.cfg.find_profile(ctx.profile.name)
-            if prof and prof.nc_datadir != info.datadir:
-                prof.nc_datadir = info.datadir
-                self.save_config()
-            if info.encryption_suspected:
-                self.error(_("Nextcloud: cifratura lato server"),
-                           next((n for n in info.notes if n.startswith(warn_prefix)), ""))
-
         def fail(msg: str) -> None:
             self.nc_notes.setText(msg.replace("\n", "<br>"))
             self.error("Nextcloud", msg)
 
         hint = self.nc_dir.text().strip()
-        run_bg(lambda: core.nc_discover(ctx, hint), done, fail)
+        run_bg(lambda: core.nc_discover(ctx, hint), lambda info: self._nc_apply(ctx, info), fail)
 
     def nc_download_users(self) -> None:
         ctx = self.ctx
@@ -2698,8 +3095,10 @@ class MainWindow(QMainWindow):
 HELP_HTML_IT = """
 <h2>Come si usa</h2>
 <ol>
-<li><b>Connetti</b>: host, utente e chiave SSH nella barra in alto, oppure un sito salvato (Ctrl+S).
-Per i dati di Nextcloud (di <code>www-data</code>) spunta <b>Usa sudo</b>.</li>
+<li><b>Connetti</b>: scrivi l'indirizzo nella barra in alto (<code>utente@server</code>, anche con
+<code>:porta</code>) e premi Invio. I server già usati vengono ricordati e li ritrovi nell'elenco dello stesso
+campo. La password viene chiesta solo se serve; se una cartella è protetta, il programma propone di usare
+sudo. Porta, chiave e il resto stanno sotto <b>Dettagli</b>.</li>
 <li>A <b>sinistra</b> c'è la VM: naviga con Invio o doppio clic, Backspace per salire, Ctrl+L per scrivere un
 percorso.</li>
 <li>A <b>destra</b> scegli la cartella locale di destinazione.</li>
@@ -2714,12 +3113,16 @@ erano: i file parziali restano in <code>.rsync-partial</code> nella destinazione
 si ritenta da soli, con attesa crescente. Alla fine una verifica a checksum controlla ogni file.</p>
 <h3>Velocità</h3>
 <ul>
-<li>LAN gigabit o più: «Copia senza delta», cifrario <code>aes128-gcm@openssh.com</code> nel sito,
-3-4 trasferimenti simultanei con «Dividi le cartelle».</li>
-<li>Internet/VPN lenta: compressione e, se serve, un limite di banda.</li>
+<li>Di suo il programma sceglie compressione e trasferimenti simultanei guardando se il server è in rete
+locale o oltre Internet/VPN (scheda Opzioni).</li>
+<li>Per spingere di più in LAN gigabit: nelle opzioni avanzate «Dividi le cartelle», e nel sito il cifrario
+<code>aes128-gcm@openssh.com</code>.</li>
+<li>Se la VM è in produzione, imposta un limite di banda.</li>
 </ul>
 <h3>Nextcloud</h3>
-<p>Nella scheda Nextcloud premi «Rileva»: trova la data directory leggendo <code>config.php</code>, elenca
+<p>Dopo la connessione il programma cerca Nextcloud da solo e, se lo trova, lo dice nel pannello del server.
+Si può sempre rifare a mano: nella scheda Nextcloud premi «Rileva»: trova la data directory leggendo
+<code>config.php</code>, elenca
 gli utenti e avvisa se è attiva la cifratura lato server (in quel caso i file sul disco sono cifrati).
 Il preset salta anteprime (<code>appdata_*</code>), cache e upload incompleti. Per una copia coerente
 attiva la modalità manutenzione durante la coda.</p>
@@ -2732,8 +3135,10 @@ Toglila quando hai finito il recupero.</p>
 HELP_HTML_EN = """
 <h2>How to use it</h2>
 <ol>
-<li><b>Connect</b>: host, user and SSH key in the top bar, or a saved site (Ctrl+S).
-For Nextcloud data (owned by <code>www-data</code>) tick <b>Use sudo</b>.</li>
+<li><b>Connect</b>: type the address in the top bar (<code>user@server</code>, optionally with
+<code>:port</code>) and press Enter. Servers you have used are remembered and listed in the same field.
+The password is asked only when needed; if a folder is protected, the program offers to use sudo.
+Port, key and the rest are under <b>Details</b>.</li>
 <li>The VM is on the <b>left</b>: browse with Enter or double-click, Backspace to go up, Ctrl+L to type a
 path.</li>
 <li>On the <b>right</b> pick the local destination folder.</li>
@@ -2748,12 +3153,16 @@ are kept in <code>.rsync-partial</code> inside the destination. Network errors a
 with growing waits. At the end a checksum pass verifies every file.</p>
 <h3>Speed</h3>
 <ul>
-<li>Gigabit LAN or faster: «Copy without delta», cipher <code>aes128-gcm@openssh.com</code> in the site,
-3-4 simultaneous transfers with «Split folders».</li>
-<li>Slow Internet/VPN: compression and, if needed, a bandwidth limit.</li>
+<li>By default the program picks compression and simultaneous transfers by checking whether the server is
+on the local network or across the Internet/VPN (Options tab).</li>
+<li>To push harder on a gigabit LAN: «Split folders» in the advanced options, and the cipher
+<code>aes128-gcm@openssh.com</code> in the site.</li>
+<li>If the VM is in production, set a bandwidth limit.</li>
 </ul>
 <h3>Nextcloud</h3>
-<p>In the Nextcloud tab press «Detect»: it finds the data directory by reading <code>config.php</code>, lists
+<p>After connecting, the program looks for Nextcloud by itself and, if found, says so in the server pane.
+You can always redo it by hand: in the Nextcloud tab press «Detect»: it finds the data directory by reading
+<code>config.php</code>, lists
 the users and warns if server-side encryption is enabled (files on disk are then encrypted).
 The preset skips previews (<code>appdata_*</code>), caches and incomplete uploads. For a consistent copy
 enable maintenance mode while the queue runs.</p>

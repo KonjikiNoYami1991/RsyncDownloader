@@ -36,6 +36,9 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
 ## Features
 
 - **Dual pane**: remote on the left, local on the right. Download by drag and drop, with the «Download ▶» button or with Ctrl+D.
+- **One field to connect**: type `user@server` (also `user@server:port`, `ssh://…` or a pasted `ssh …` command) and press Enter. Servers you have used are remembered and offered together with the hosts in `~/.ssh/config`.
+- **Asks only when needed**: the password is requested if the server rejects the key; if a folder is protected, the app checks that `sudo` works and offers to use it; Nextcloud is recognised automatically after connecting.
+- **Tunes itself**: compression and simultaneous transfers are picked by checking whether the server is on the local network or across the Internet/VPN. The technical options remain available under «Advanced options».
 - **Only rsync and SSH**: remote browsing uses `rsync --list-only`, so the server only needs `sshd` and `rsync`. It also works when files can only be read through `sudo`.
 - **Automatic resume**: interrupted files are kept in `.rsync-partial` and the download continues from there. This covers pause, network drops, VM reboots and closing the app, and also large files going to FTP/FTPS, SFTP, WebDAV and S3.
 - **Smart retries**: network errors, timeouts and dropped SSH sessions are retried automatically with growing waits (10 s, 20 s, 40 s… up to 5 minutes).
@@ -51,7 +54,7 @@ The interface feels like the MobaXterm SSH browser and FileZilla: **the VM on th
   - warns if **server-side encryption** is enabled;
   - a preset that skips previews, caches and incomplete uploads;
   - maintenance mode through `occ`, optionally automatic while the queue runs.
-- **Site manager** like FileZilla's. Profiles are saved; passwords never are.
+- **Site manager** like FileZilla's, for renaming or tweaking the remembered servers. Passwords are never saved.
 - **Queue** with progress, speed, time left, current file, pause/resume/cancel and a full rsync log for each item.
 - **Free-space check** before downloading.
 - **Remote destinations with no double hop**: download from the VM straight to another SSH server, an SMB/NFS share, SFTP, FTP/FTPS, WebDAV (Nextcloud, ownCloud…), S3 or any rclone remote. Data is never saved locally and then copied again.
@@ -189,7 +192,7 @@ Releases are made by GitHub Actions (`.github/workflows/release.yml`). On every 
      sudo setfacl -R -m u:user:rX /path/to/data
      ```
 
-   - **Passwordless sudo for rsync only**: in that case tick *Use sudo*. Create the rule with `sudo visudo -f /etc/sudoers.d/rsyncdl`:
+   - **Passwordless sudo for rsync only**: the app offers to use it by itself when it meets a protected folder. Create the rule with `sudo visudo -f /etc/sudoers.d/rsyncdl`:
 
      ```text
      user ALL=(root) NOPASSWD: /usr/bin/rsync
@@ -199,11 +202,16 @@ Releases are made by GitHub Actions (`.github/workflows/release.yml`). On every 
 
 ## Using the GUI
 
-1. **Connect**: enter host, user and (if needed) key in the top bar, tick *Use sudo* if required and press **Connect**. *File → Site manager* (Ctrl+S) saves profiles like FileZilla.
+1. **Connect**: type the address in the top bar, for example `admin@192.168.1.10`, and press Enter. `admin@server:2222`, `ssh://admin@server:2222/path` and a pasted `ssh -p 2222 admin@server` command work too.
+   - The server is remembered: next time pick it from the list of the same field, which also shows the hosts in `~/.ssh/config`. On startup the last one used is already filled in.
+   - If the server rejects the key, the app asks for the password (it is never saved).
+   - If you open a folder your user cannot read, the app checks whether `sudo -n rsync` works and asks whether to use it; the answer is kept for that server.
+   - If the server hosts Nextcloud, a notice in the pane takes you to the data or to the user selection.
+   - Port, key, password and sudo can always be set by hand with **Details**; *File → Site manager* (Ctrl+S) is for renaming, tweaking or deleting remembered servers.
 2. **Browse the VM on the left**: Enter or double-click to open, Backspace to go up, Ctrl+L to type a path.
 3. **Pick the local destination on the right**: the badge shows the free space.
 4. **Download**: drag from left to right, or select and press **Download ▶** or Ctrl+D. The right-click menu also has *Download to…*, *Compute size* and *Copy path*.
-5. **Queue**: progress, speed, time left and current file. Pause, Resume (also to retry failed items), Cancel and Open log. A checksum verification runs at the end.
+5. **Queue**: progress, speed, time left and current file. Pause, Resume (also to retry failed items) and Cancel act on the selected rows, or on the whole queue when none is selected. A checksum verification runs at the end; **Open folder** takes you to the downloaded files and **Open log** to the full list.
 
 ### Keyboard shortcuts
 
@@ -220,12 +228,24 @@ Releases are made by GitHub Actions (`.github/workflows/release.yml`). On every 
 | Alt+underlined letter | jump to that field |
 | F1 | quick guide |
 
-### rsync options («rsync options» tab)
+### Options («Options» tab)
+
+The few choices that really matter are at the top; the rest is under **Advanced options**, which opens by itself if you had changed something in the past.
+
+With **Pick compression and simultaneous transfers automatically** (on in new installs) the app looks at the server address after connecting:
+
+| Network | What it picks |
+|---|---|
+| local (private address) | no compression, up to 3 transfers at once |
+| Internet or VPN (public address, including the 100.64.0.0/10 range used by Tailscale) | compression, up to 2 transfers at once |
+| unknown (e.g. ProxyJump, unresolved name) | the values set by hand |
+
+The line under the checkbox says what was chosen. If you upgrade from an earlier version and had already set compression or simultaneous transfers, the checkbox is off and your values are untouched. A VPN that uses private addresses is treated as a local network: in that case untick the box and enable compression by hand.
 
 | Option | When to use it |
 |---|---|
-| Simultaneous transfers + Split folders | fast LAN and multi-core CPU: 3-4 rsync processes in parallel |
 | Bandwidth limit | avoid saturating the network or disk of a production VM |
+| Simultaneous transfers + Split folders | fast LAN and multi-core CPU: 3-4 rsync processes in parallel |
 | Compression | only on slow Internet/VPN links; photos and videos do not compress |
 | Copy without delta | gigabit or faster LAN |
 | Resume by appending | huge files (disk images, videos) |
@@ -319,7 +339,7 @@ How it works:
 
 #### Resuming large files with rclone
 
-On its own, rclone does not resume interrupted files: if a transfer fails it deletes the partial file and starts from zero next time. That is why large files (default threshold 64 MiB, adjustable in *rsync options*) do not go through rclone but through a resume engine that uses each protocol's native commands. The VM is read from the right point with `rclone cat --offset`, always streamed. Small files stay with rclone, which is more efficient for them.
+On its own, rclone does not resume interrupted files: if a transfer fails it deletes the partial file and starts from zero next time. That is why large files (default threshold 64 MiB, adjustable in *Options → Advanced options*) do not go through rclone but through a resume engine that uses each protocol's native commands. The VM is read from the right point with `rclone cat --offset`, always streamed. Small files stay with rclone, which is more efficient for them.
 
 | Destination | Resume | How |
 |---|---|---|
@@ -369,7 +389,7 @@ S3 keys are read from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 ## Recovering Nextcloud data
 
-1. Connect with *Use sudo* (or the read-only ACL), open the **Nextcloud** tab and press **Detect**. The app:
+1. Connect: the app looks for Nextcloud by itself and, if found, says so in the server pane (if the data can only be read with sudo, it offers to use it). You can always redo it by hand from the **Nextcloud** tab with **Detect**, optionally giving the data directory. The app:
    - reads `config.php` in the most common locations and takes `datadirectory` from it;
    - lists the users (the folders containing `files/`) and the Group folders;
    - **warns if server-side encryption is enabled**. In that case the files on disk are encrypted and must first be decrypted with `occ encryption:decrypt-all`, or downloaded with the Nextcloud client.
@@ -389,6 +409,7 @@ S3 keys are read from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 ## Speed tips for 50 GB and more
 
+- By default the app picks compression and simultaneous transfers from the network type (see [Options](#options-options-tab)). The tips below are for pushing further, from the advanced options.
 - **Gigabit or faster LAN**:
   - cipher `aes128-gcm@openssh.com` in the site (CPU with AES-NI);
   - «Copy without delta»;
@@ -443,7 +464,7 @@ Designed following WCAG 2.1/2.2 level AA.
 | *Authentication refused* | wrong user, key or password; try `ssh user@host` in a terminal |
 | *The host key changed* | VM reinstalled? Check it, then `ssh-keygen -R <host>` |
 | *sudo asks for a password* | the NOPASSWD rule is missing (see [Preparing the VM](#preparing-the-vm)) |
-| *Permission denied on …* | the files belong to `www-data`: enable *Use sudo* or the read-only ACL |
+| *Permission denied on …* | the files belong to `www-data`: the app offers sudo if it works without a password on the server, otherwise create the NOPASSWD rule or the read-only ACL |
 | *rsync is not installed on the VM* | `sudo apt install rsync` on the VM |
 | *Found openrsync* (macOS) | `brew install rsync` |
 | *No usable rsync found* (Windows) | install cwRsync, MSYS2 or WSL; then *Tools → Local rsync…* |

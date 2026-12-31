@@ -25,6 +25,19 @@ Dipendenze: Python 3.9+, rsync >= 3.1 in locale, OpenSSH client, rsync sul serve
 
 Changelog
 ---------
+1.5.0 - 2026-12-31
+    Aggiunto: connessione da un solo campo (utente@server, utente@server:porta, ssh://..., anche il
+    comando «ssh utente@server -p 2222» incollato così com'è) con i server già usati ricordati da
+    soli e gli host di ~/.ssh/config proposti nell'elenco; la password viene chiesta solo se serve.
+    Aggiunto: sudo proposto dal programma quando una cartella non si può leggere (controlla prima
+    che «sudo -n rsync» funzioni) e ricordato per quel server.
+    Aggiunto: Nextcloud riconosciuto da solo dopo la connessione, con un avviso nel pannello del
+    server per aprire i dati o scegliere gli utenti; la ricerca usa poche chiamate rsync in tutto.
+    Aggiunto: regolazione automatica di compressione e trasferimenti simultanei in base alla rete
+    (locale o Internet); le opzioni tecniche sono raccolte sotto «Opzioni avanzate».
+    Modificato: Pausa, Riprendi e Annulla agiscono su tutta la coda se non c'è una selezione; a
+    coda finita un pulsante apre la cartella di destinazione; testi dell'interfaccia semplificati.
+
 1.4.1 - 2026-12-03
     Corretto: avanzamento con rsync 3.5.2 e successivi, che scrivono le unità nei valori
     (es. «782,448B», «113,295B/s»); a trasferimento riuscito l'avanzamento va sempre al 100%.
@@ -71,6 +84,7 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import ipaddress
 import json
 import os
 import posixpath
@@ -78,6 +92,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -92,8 +107,8 @@ from .i18n import N_, _
 
 APP_NAME = "RsyncDownloader"
 APP_ID = "rsyncdl"
-__version__ = "1.4.1"
-__build_date__ = "2026-12-03"
+__version__ = "1.5.0"
+__build_date__ = "2026-12-31"
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -170,6 +185,14 @@ NC_EXCLUDES_ANYWHERE = ("*.ocTransferId*.part",)  # upload in corso
 
 class RsyncDlError(Exception):
     """Errore con messaggio già comprensibile per l'utente."""
+
+
+class AuthError(RsyncDlError):
+    """SSH ha rifiutato chiave o password: l'interfaccia può chiedere la password e riprovare."""
+
+
+class PermissionDenied(RsyncDlError):
+    """La cartella remota non è leggibile da questo utente: l'interfaccia può proporre sudo."""
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +568,7 @@ class TransferOptions:
     resume_threshold_mb: int = 64  # rclone: da questa dimensione un file usa la ripresa
     partial_dir: str = ".rsync-partial"
     extra_args: str = ""         # opzioni rsync aggiuntive (esperti)
+    auto_tune: bool = True       # GUI: compressione e trasferimenti simultanei scelti in base alla rete
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -553,6 +577,10 @@ class TransferOptions:
     def from_dict(cls, d: dict) -> TransferOptions:
         names = {f.name for f in dataclasses.fields(cls)}
         o = cls(**{k: v for k, v in d.items() if k in names})
+        if d and "auto_tune" not in d:
+            # configurazione salvata da una versione precedente: la regolazione automatica si attiva
+            # solo se le due opzioni che governa erano rimaste ai valori predefiniti
+            o.auto_tune = not o.compress and int(o.parallel or 1) == 1
         o.parallel = max(1, min(16, int(o.parallel or 1)))
         o.retries = max(0, int(o.retries))
         o.retry_wait = max(1, int(o.retry_wait))
@@ -713,20 +741,28 @@ def explain_ssh_error(stderr: str, rc: int) -> str:
     return out
 
 
+def is_auth_error(stderr: str) -> bool:
+    low = stderr.lower()
+    return "permission denied" in low and ("publickey" in low or "password" in low)
+
+
 @dataclass
 class ConnectionInfo:
     remote_rsync: str = ""
     sudo_ok: bool | None = None
     home: str = ""
+    network: str = ""  # lan | wan | "" (non determinabile)
 
 
 def test_connection(ctx: SshContext) -> ConnectionInfo:
     """Verifica ssh, rsync remoto e (se richiesto) sudo. Solleva RsyncDlError con spiegazione."""
     cp = ctx.run_remote('printf "%s\\n" "$HOME"; command -v rsync || echo __NORSYNC__', timeout=45)
     if cp.returncode != 0:
-        raise RsyncDlError(_("Connessione SSH non riuscita: ") + explain_ssh_error(_decode(cp.stderr), cp.returncode))
+        err = _decode(cp.stderr)
+        kind = AuthError if is_auth_error(err) else RsyncDlError
+        raise kind(_("Connessione SSH non riuscita: ") + explain_ssh_error(err, cp.returncode))
     lines = _decode(cp.stdout).splitlines()
-    info = ConnectionInfo(home=lines[0].strip() if lines else "")
+    info = ConnectionInfo(home=lines[0].strip() if lines else "", network=network_kind(ctx))
     if "__NORSYNC__" in lines:
         raise RsyncDlError(_("Connessione riuscita, ma rsync non è installato sulla VM.\n"
                              "Installalo sulla VM, es.: sudo apt install rsync  (oppure dnf/zypper/apk)"))
@@ -745,6 +781,226 @@ def test_connection(ctx: SshContext) -> ConnectionInfo:
     info.sudo_ok = True if ctx.profile.use_sudo else None
     info.remote_rsync = out.splitlines()[0].strip() if out else "?"
     return info
+
+
+def sudo_available(ctx: SshContext) -> bool:
+    """True se sul server «sudo -n rsync» parte senza chiedere la password."""
+    cmd = (ctx.profile.sudo_rsync.strip() or "sudo -n rsync") + " --version"
+    try:
+        return ctx.run_remote(cmd, timeout=45).returncode == 0
+    except RsyncDlError:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Indirizzi scritti a mano, ~/.ssh/config, tipo di rete                         #
+# --------------------------------------------------------------------------- #
+@dataclass
+class Address:
+    """Quello che si ricava da «utente@server:porta» e simili; i campi vuoti non erano indicati."""
+
+    host: str = ""
+    user: str = ""
+    port: int = 0
+    path: str = ""
+    identity: str = ""
+
+
+def _split_host_port(hostport: str) -> tuple[str, int, str]:
+    """«host», «host:22», «[::1]:22», «host:/percorso» -> (host, porta, percorso)."""
+    hostport = hostport.strip()
+    path = ""
+    if hostport.startswith("["):  # IPv6 tra parentesi
+        host, _sep, rest = hostport[1:].partition("]")
+        rest = rest.lstrip(":") if rest.startswith(":") else rest
+    elif hostport.count(":") > 1:  # IPv6 senza parentesi: niente porta né percorso
+        return hostport, 0, ""
+    else:
+        host, _sep, rest = hostport.partition(":")
+    port = 0
+    if rest:
+        digits = rest.split("/", 1)[0]
+        if digits.isdigit():
+            port = int(digits)
+            path = rest[len(digits):]
+        else:
+            path = rest
+    return host, port, path
+
+
+def parse_address(text: str) -> Address:
+    """Capisce i modi più comuni di scrivere un server SSH.
+
+    Accetta «server», «utente@server», «utente@server:2222», «utente@server:/percorso»,
+    «ssh://utente@server:2222/percorso» e anche un comando incollato così com'è, come
+    «ssh -p 2222 -i ~/.ssh/chiave utente@server». Solleva RsyncDlError se non c'è un host.
+    """
+    text = (text or "").strip()
+    a = Address()
+    if not text:
+        raise RsyncDlError(_("Scrivi l'indirizzo del server, es. utente@192.168.1.10"))
+    words = text.split()
+    if words[0] in ("ssh", "sftp", "scp"):
+        try:
+            words = shlex.split(text)[1:]
+        except ValueError:
+            words = words[1:]
+        target = ""
+        i = 0
+        while i < len(words):
+            w = words[i]
+            nxt = words[i + 1] if i + 1 < len(words) else ""
+            if w in ("-p", "-P") and nxt.isdigit():
+                a.port = int(nxt)
+                i += 2
+            elif w.startswith("-p") and w[2:].isdigit():
+                a.port = int(w[2:])
+                i += 1
+            elif w == "-l" and nxt:
+                a.user = nxt
+                i += 2
+            elif w == "-i" and nxt:
+                a.identity = nxt
+                i += 2
+            elif w in ("-o", "-J", "-F", "-c", "-L", "-R", "-D", "-b", "-E", "-W"):
+                i += 2
+            elif w.startswith("-"):
+                i += 1
+            else:
+                target = target or w  # il primo argomento libero è il server; il resto è il comando
+                i += 1
+        text = target
+        if not text:
+            raise RsyncDlError(_("Nel comando incollato manca il server (es. ssh utente@server)."))
+    low = text.lower()
+    for scheme in ("ssh://", "sftp://", "rsync://"):
+        if low.startswith(scheme):
+            text = text[len(scheme):]
+            hostpart, slash, rest = text.partition("/")
+            text = hostpart
+            a.path = "/" + rest if slash else ""
+            break
+    if "@" in text:
+        user, _sep, text = text.rpartition("@")
+        a.user = a.user or user.split(":", 1)[0]  # un'eventuale password nell'URL viene ignorata
+    host, port, path = _split_host_port(text)
+    a.host = host.strip()
+    a.port = a.port or port
+    a.path = a.path or path
+    if not a.host or any(c.isspace() for c in a.host) or a.host.startswith("-") or "/" in a.host:
+        raise RsyncDlError(_("Indirizzo non riconosciuto: {text}. Scrivilo come utente@server oppure "
+                             "utente@server:porta.", text=text))
+    if a.port and not (0 < a.port < 65536):
+        raise RsyncDlError(_("Porta non valida (1-65535)."))
+    return a
+
+
+def address_label(user: str, host: str, port: int = 22) -> str:
+    """Il modo breve di scrivere un server: utente@host oppure utente@host:porta."""
+    host = host.strip()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    label = f"{user.strip()}@{host}" if user.strip() else host
+    return f"{label}:{int(port)}" if port and int(port) != 22 else label
+
+
+def ssh_config_hosts(path: str | None = None) -> list[str]:
+    """Gli alias «Host» di ~/.ssh/config (senza caratteri jolly), nell'ordine del file."""
+    cfg = Path(path) if path else Path.home() / ".ssh" / "config"
+    out: list[str] = []
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        m = re.match(r"(?i)^host[\s=]+(.+)$", line)
+        if not m:
+            continue
+        for name in m.group(1).split():
+            name = name.strip('"')
+            if name and not any(c in name for c in "*?!") and name not in out:
+                out.append(name)
+    return out
+
+
+def classify_ip(addr: str) -> str:
+    """«lan» per gli indirizzi privati o locali, «wan» per quelli pubblici, '' se non è un IP."""
+    try:
+        ip = ipaddress.ip_address(addr.strip().strip("[]").split("%", 1)[0])
+    except ValueError:
+        return ""
+    if ip.is_loopback or ip.is_link_local or ip.is_private:
+        return "lan"
+    return "wan"
+
+
+def network_kind(ctx: SshContext) -> str:
+    """Capisce se il server è in rete locale («lan») o oltre Internet/VPN («wan»).
+
+    Chiede a ssh il nome vero dell'host («ssh -G» applica ~/.ssh/config, quindi vale anche per
+    gli alias), lo risolve e guarda se l'indirizzo è privato. Con un ProxyJump o un ProxyCommand
+    il percorso reale non si può sapere: in quel caso, e a ogni dubbio, restituisce ''.
+    """
+    host = ctx.profile.host.strip().strip("[]")
+    try:
+        cp = subprocess.run([*ctx.backend.ssh_argv, *ctx._ssh_opts(mux=False), "-G", ctx.profile.userhost],
+                            capture_output=True, timeout=10, env=ctx.env(), stdin=subprocess.DEVNULL,
+                            creationflags=_popen_flags())
+        if cp.returncode == 0:
+            conf = dict(line.split(None, 1) for line in _decode(cp.stdout).splitlines() if " " in line.strip())
+            if conf.get("proxyjump", "none").strip() != "none" or conf.get("proxycommand", "none").strip() != "none":
+                return ""
+            host = conf.get("hostname", host).strip() or host
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    kind = classify_ip(host)
+    if kind:
+        return kind
+    result: list[str] = []
+
+    def resolve() -> None:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except (OSError, UnicodeError):
+            return
+        kinds = {classify_ip(str(info[4][0])) for info in infos}
+        result.append("lan" if kinds == {"lan"} else "wan" if "wan" in kinds else "")
+
+    t = threading.Thread(target=resolve, daemon=True)  # getaddrinfo non ha timeout: non deve bloccare
+    t.start()
+    t.join(5)
+    return result[0] if result else ""
+
+
+AUTO_PARALLEL = {"lan": 3, "wan": 2}
+
+
+def effective_options(opts: TransferOptions, network: str = "") -> TransferOptions:
+    """Le opzioni davvero usate: con la regolazione automatica attiva, compressione e numero di
+    trasferimenti simultanei si decidono in base al tipo di rete; il resto non viene toccato.
+
+    * rete locale: niente compressione (rallenterebbe), 3 trasferimenti insieme, perché il limite
+      di solito è la cifratura SSH che usa un solo core per flusso;
+    * Internet o VPN: compressione attiva (rsync negozia zstd/lz4 e salta da solo i formati già
+      compressi), 2 trasferimenti insieme;
+    * rete non determinabile: come indicato a mano.
+    """
+    out = TransferOptions.from_dict(opts.to_dict())
+    if not opts.auto_tune or network not in AUTO_PARALLEL:
+        return out
+    out.compress = network == "wan"
+    out.parallel = max(1, min(16, max(int(opts.parallel or 1), AUTO_PARALLEL[network])))
+    return out
+
+
+def describe_auto(network: str) -> str:
+    """Una frase su cosa ha scelto la regolazione automatica."""
+    if network == "lan":
+        return _("Rete locale: copio senza compressione, fino a {n} trasferimenti insieme.", n=AUTO_PARALLEL["lan"])
+    if network == "wan":
+        return _("Internet o VPN: copio con compressione, fino a {n} trasferimenti insieme.", n=AUTO_PARALLEL["wan"])
+    return _("Tipo di rete non riconosciuto: uso le opzioni indicate a mano.")
 
 
 # --------------------------------------------------------------------------- #
@@ -811,9 +1067,9 @@ def list_dir(ctx: SshContext, path: str, timeout: float = 120) -> list[RemoteEnt
     if cp.returncode not in (0, 24):
         err = _decode(cp.stderr)
         if "Permission denied" in err and not ctx.profile.use_sudo:
-            raise RsyncDlError(_("Permesso negato su {path}. I dati di Nextcloud appartengono di solito a "
-                                 "www-data: attiva 'Usa sudo' nel profilo.", path=path)
-                               + "\n\n" + _("Dettagli:") + "\n" + err.strip()[-600:])
+            raise PermissionDenied(_("Permesso negato su {path}. I dati di Nextcloud appartengono di solito a "
+                                     "www-data: attiva 'Usa sudo' nel profilo.", path=path)
+                                   + "\n\n" + _("Dettagli:") + "\n" + err.strip()[-600:])
         if "No such file or directory" in err:
             raise RsyncDlError(_("La cartella remota non esiste: {path}", path=path))
         raise RsyncDlError(_("Impossibile elencare {path}: ", path=path) + explain_ssh_error(err, cp.returncode))
@@ -828,6 +1084,32 @@ def list_dir(ctx: SshContext, path: str, timeout: float = 120) -> list[RemoteEnt
         out.append(RemoteEntry(name, posixpath.join(path, name), _kind(mode), size, mtime, mode))
     out.sort(key=lambda e: (not e.is_dir, e.name.lower()))
     return out
+
+
+def probe_existing(ctx: SshContext, paths: Sequence[str], timeout: float = 60) -> set[str]:
+    """Quali di questi percorsi remoti esistono e sono visibili, con una sola chiamata a rsync.
+
+    Con più sorgenti rsync elenca quelle che trova e segnala le altre (codice 23) senza fermarsi;
+    ``--relative`` fa stampare il percorso intero, così si capisce quale sorgente ha risposto.
+    """
+    wanted = {norm_remote_dir(p).rstrip("/") or "/": p for p in paths}
+    if not wanted:
+        return set()
+    specs = [ctx.remote(p) if i == 0 else ":" + p for i, p in enumerate(wanted)]
+    argv = [*ctx.rsync_base(), "--list-only", "--relative", "--no-h", "-8", *specs]
+    cp = ctx.run(argv, timeout=timeout)
+    if cp.returncode not in (0, 23, 24):
+        raise RsyncDlError(_("Impossibile elencare {path}: ", path=", ".join(list(wanted)[:3]))
+                           + explain_ssh_error(_decode(cp.stderr), cp.returncode))
+    found: set[str] = set()
+    for line in _decode(cp.stdout).splitlines():
+        parsed = parse_list_line(line)
+        if not parsed:
+            continue
+        key = "/" + parsed[3].strip("/")
+        if key in wanted:
+            found.add(wanted[key])
+    return found
 
 
 @dataclass
@@ -926,7 +1208,12 @@ def nc_discover(ctx: SshContext, hint: str = "") -> NextcloudInfo:
     info = NextcloudInfo()
     datadir = hint.strip()
     if not datadir:
-        for cfg in NC_CONFIG_CANDIDATES:
+        try:
+            present = probe_existing(ctx, NC_CONFIG_CANDIDATES)
+            cfg_candidates: Sequence[str] = [c for c in NC_CONFIG_CANDIDATES if c in present]
+        except RsyncDlError:
+            cfg_candidates = NC_CONFIG_CANDIDATES  # sonda non riuscita: si prova un percorso alla volta
+        for cfg in cfg_candidates:
             data = fetch_remote_file(ctx, cfg)
             if not data:
                 continue
@@ -945,6 +1232,12 @@ def nc_discover(ctx: SshContext, hint: str = "") -> NextcloudInfo:
                 info.encryption_suspected = True
             break
     candidates = [datadir] if datadir else list(NC_DATADIR_CANDIDATES)
+    if not datadir:
+        try:  # .ocdata è il file che Nextcloud mette in ogni data directory
+            marked = probe_existing(ctx, [posixpath.join(c, ".ocdata") for c in candidates])
+            candidates = [c for c in candidates if posixpath.join(c, ".ocdata") in marked]
+        except RsyncDlError:
+            pass
     for cand in candidates:
         try:
             entries = list_dir(ctx, cand, timeout=60)
@@ -969,24 +1262,49 @@ def nc_discover(ctx: SshContext, hint: str = "") -> NextcloudInfo:
             info.encryption_suspected = True
         elif not e.name.startswith("appdata_") and e.name not in ("files_external", "__groupfolders"):
             info.users.append(e.name)
-    # un utente vero ha la sottocartella files/; controlliamo i primi per scartare cartelle estranee
+    # un utente vero ha la sottocartella files/: si scartano le cartelle estranee, cento per chiamata
     checked: list[str] = []
-    for u in info.users[:200]:
+    for start in range(0, len(info.users), 100):
+        chunk = info.users[start:start + 100]
+        wanted = [posixpath.join(info.datadir, u, sub) for u in chunk for sub in ("files", "files_encryption")]
         try:
-            sub = {e.name for e in list_dir(ctx, posixpath.join(info.datadir, u), timeout=60)}
+            present = probe_existing(ctx, wanted, timeout=120)
         except RsyncDlError:
+            checked += chunk  # controllo non riuscito: meglio tenerle che nasconderle
             continue
-        if "files_encryption" in sub:
-            info.encryption_suspected = True
-        if "files" in sub:
-            checked.append(u)
-    info.users = checked + info.users[200:]
+        for u in chunk:
+            if posixpath.join(info.datadir, u, "files_encryption") in present:
+                info.encryption_suspected = True
+            if posixpath.join(info.datadir, u, "files") in present:
+                checked.append(u)
+    info.users = checked
     if info.encryption_suspected:
         info.notes.append(_("ATTENZIONE: sembra attiva la cifratura lato server. I file nella data directory "
                             "sono cifrati: prima di copiarli decifra con 'occ encryption:decrypt-all' "
                             "(serve spazio libero) oppure scaricali dal client Nextcloud."))
     info.notes.append(_("I file su storage esterni (SMB, S3...) non sono nella data directory."))
     return info
+
+
+def nc_autodetect(ctx: SshContext) -> tuple[NextcloudInfo | None, bool]:
+    """Cerca Nextcloud senza disturbare: (informazioni o None, «c'è ma serve sudo»).
+
+    Usato subito dopo la connessione. Non solleva errori: se non trova nulla restituisce
+    (None, False); se vede la cartella di installazione ma non riesce a leggerne i dati con
+    questo utente restituisce (None, True), così l'interfaccia può proporre sudo.
+    """
+    try:
+        return nc_discover(ctx, ctx.profile.nc_datadir), False
+    except RsyncDlError:
+        pass
+    if ctx.profile.use_sudo:
+        return None, False
+    roots = [posixpath.dirname(posixpath.dirname(c)) for c in NC_CONFIG_CANDIDATES]
+    try:
+        seen = probe_existing(ctx, [posixpath.join(r, name) for r in roots for name in ("occ", "config")])
+    except RsyncDlError:
+        return None, False
+    return None, bool(seen)
 
 
 def nc_maintenance(ctx: SshContext, on: bool) -> str:
@@ -1577,7 +1895,7 @@ def check_free_space(dest_dir: str, needed: int) -> str | None:
 # --------------------------------------------------------------------------- #
 _CFG_STR_KEYS = ("theme", "language", "last_profile", "last_local_dir", "backend_kind", "custom_rsync", "custom_ssh",
                  "last_destination", "rclone_path")
-_CFG_BOOL_KEYS = ("animations", "auto_start", "nc_maintenance_during_queue")
+_CFG_BOOL_KEYS = ("animations", "auto_start", "nc_maintenance_during_queue", "remember_sites")
 
 
 @dataclass
@@ -1594,6 +1912,7 @@ class AppConfig:
     animations: bool = True
     auto_start: bool = True         # avvia la coda appena si aggiunge un download
     nc_maintenance_during_queue: bool = False
+    remember_sites: bool = True     # ricorda da solo i server a cui ci si collega (mai le password)
     destinations: list[dict] = field(default_factory=list)  # destinazioni salvate (senza segreti)
     last_destination: str = ""
     rclone_path: str = ""           # vuoto = cerca rclone nel PATH

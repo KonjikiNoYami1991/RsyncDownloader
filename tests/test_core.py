@@ -277,3 +277,121 @@ def test_split_respects_nextcloud_preset(remote):
     assert labels == ["alice/files"]  # cache, uploads e cestino esclusi; nessun file sciolto
     assert core.nc_is_excluded(str(dd / "alice" / "cache"), str(dd), opts)
     assert not core.nc_is_excluded(str(dd / "alice" / "files" / "cache"), str(dd), opts)
+
+
+# ------------------------------------------------- indirizzi, rete, sonde ---
+def test_parse_address_forms():
+    a = core.parse_address("me@host")
+    assert (a.user, a.host, a.port, a.path) == ("me", "host", 0, "")
+    a = core.parse_address(" me@host:2222 ")
+    assert (a.user, a.host, a.port) == ("me", "host", 2222)
+    a = core.parse_address("me@host:/srv/my dir")
+    assert (a.host, a.port, a.path) == ("host", 0, "/srv/my dir")
+    a = core.parse_address("ssh://me@h:2200/a/b")
+    assert (a.user, a.host, a.port, a.path) == ("me", "h", 2200, "/a/b")
+    a = core.parse_address("ssh -p 2222 -i ~/.ssh/k -o Foo=bar me@host uptime")  # comando incollato
+    assert (a.user, a.host, a.port, a.identity) == ("me", "host", 2222, "~/.ssh/k")
+    assert core.parse_address("ssh -l bob h").user == "bob"
+    a = core.parse_address("[fe80::1]:2200")
+    assert (a.host, a.port) == ("fe80::1", 2200)
+    assert core.parse_address("me@fe80::1").host == "fe80::1"
+    assert core.parse_address("sftp://u:segreta@h/x").user == "u"  # la password nell'URL non si usa
+    for bad in ("", "due parole", "ssh -p 22", "-oProxyCommand=x", "me@host:99999"):
+        with pytest.raises(core.RsyncDlError):
+            core.parse_address(bad)
+
+
+def test_address_label_and_ssh_config(tmp_path):
+    assert core.address_label("me", "h") == "me@h"
+    assert core.address_label("me", "h", 2222) == "me@h:2222"
+    assert core.address_label("", "fe80::1", 22) == "[fe80::1]"
+    cfg = tmp_path / "config"
+    cfg.write_text("Host nas vm-*\n  HostName 10.0.0.1\nhost = prox\nHost *\n  User x\n# Host no\n")
+    assert core.ssh_config_hosts(str(cfg)) == ["nas", "prox"]
+    assert core.ssh_config_hosts(str(tmp_path / "manca")) == []
+
+
+def test_auto_tune_and_migration():
+    assert core.classify_ip("192.168.1.5") == "lan" and core.classify_ip("10.1.2.3") == "lan"
+    assert core.classify_ip("8.8.8.8") == "wan" and core.classify_ip("100.100.1.1") == "wan"  # CGNAT/Tailscale
+    assert core.classify_ip("fd00::1") == "lan" and core.classify_ip("nas.local") == ""
+    opts = TransferOptions()
+    assert opts.auto_tune
+    lan = core.effective_options(opts, "lan")
+    assert (lan.compress, lan.parallel) == (False, 3)
+    wan = core.effective_options(opts, "wan")
+    assert (wan.compress, wan.parallel) == (True, 2)
+    unknown = core.effective_options(opts, "")
+    assert (unknown.compress, unknown.parallel) == (False, 1)
+    assert (opts.compress, opts.parallel) == (False, 1)  # l'originale non viene toccato
+    manual = TransferOptions(auto_tune=False, compress=True, parallel=5)
+    assert (core.effective_options(manual, "lan").compress, core.effective_options(manual, "lan").parallel) == (True, 5)
+    assert core.effective_options(TransferOptions(parallel=6), "lan").parallel == 6  # mai meno di quanto chiesto
+    # configurazioni salvate prima di questa opzione: automatica solo se i due valori erano i predefiniti
+    old = TransferOptions().to_dict()
+    del old["auto_tune"]
+    assert TransferOptions.from_dict(old).auto_tune
+    assert not TransferOptions.from_dict({**old, "compress": True}).auto_tune
+    assert not TransferOptions.from_dict({**old, "parallel": 4}).auto_tune
+    assert not TransferOptions.from_dict({**old, "auto_tune": False}).auto_tune
+    assert "LAN" not in core.describe_auto("lan") and core.describe_auto("") and core.describe_auto("wan")
+
+
+@pytestmark_int
+def test_probe_existing_one_call(remote, monkeypatch):
+    ctx, dd, _ = remote
+    calls = []
+    real_run = ctx.run
+    monkeypatch.setattr(ctx, "run", lambda argv, timeout=60: calls.append(argv) or real_run(argv, timeout=timeout))
+    wanted = [str(dd / "alice" / "files"), str(dd / "bob" / "files"), str(dd / "nessuno" / "files"),
+              str(dd / "alice" / "files" / "Foto 2024"), str(dd / "nextcloud.log")]
+    found = core.probe_existing(ctx, wanted)
+    assert found == set(wanted) - {str(dd / "nessuno" / "files")}
+    assert len(calls) == 1
+    assert core.probe_existing(ctx, []) == set()
+    assert core.probe_existing(ctx, [str(dd / "nessuno")]) == set()
+
+
+@pytestmark_int
+def test_nc_autodetect(remote, monkeypatch):
+    ctx, dd, tmp = remote
+    ctx.profile.nc_datadir = ""
+    inst = tmp / "remote" / "www" / "nextcloud"
+    (inst / "config").mkdir(parents=True)
+    (inst / "config" / "config.php").write_text(f"<?php $CONFIG = array ('datadirectory' => '{dd}',);")
+    monkeypatch.setattr(core, "NC_CONFIG_CANDIDATES", ("/non/esiste/config/config.php",
+                                                       str(inst / "config" / "config.php")))
+    monkeypatch.setattr(core, "NC_DATADIR_CANDIDATES", ("/non/esiste/data",))
+    info, needs_sudo = core.nc_autodetect(ctx)
+    assert info is not None and not needs_sudo
+    assert info.datadir == str(dd) and sorted(info.users) == ["alice", "bob"]
+    # config.php illeggibile ma installazione visibile: niente dati, però si può proporre sudo
+    (inst / "config" / "config.php").unlink()
+    info, needs_sudo = core.nc_autodetect(ctx)
+    assert info is None and needs_sudo
+    ctx.profile.use_sudo = True
+    ctx.profile.sudo_rsync = "rsync"  # il finto server non ha sudo
+    assert core.nc_autodetect(ctx) == (None, False)
+    # nessuna traccia di Nextcloud: silenzio
+    ctx.profile.use_sudo = False
+    monkeypatch.setattr(core, "NC_CONFIG_CANDIDATES", ("/non/esiste/config/config.php",))
+    assert core.nc_autodetect(ctx) == (None, False)
+
+
+@pytestmark_int
+def test_nc_discover_finds_datadir_by_marker(remote, monkeypatch):
+    ctx, dd, _ = remote
+    monkeypatch.setattr(core, "NC_CONFIG_CANDIDATES", ("/non/esiste/config/config.php",))
+    monkeypatch.setattr(core, "NC_DATADIR_CANDIDATES", ("/non/esiste/data", str(dd)))
+    assert core.nc_discover(ctx).datadir == str(dd)
+
+
+@pytestmark_int
+def test_sudo_available_and_auth_error(remote, monkeypatch):
+    ctx, _dd, _ = remote
+    ctx.profile.sudo_rsync = "rsync"
+    assert core.sudo_available(ctx)
+    ctx.profile.sudo_rsync = "false"
+    assert not core.sudo_available(ctx)
+    assert core.is_auth_error("me@h: Permission denied (publickey,password).")
+    assert not core.is_auth_error("rsync: opendir failed: Permission denied (13)")

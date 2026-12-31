@@ -183,6 +183,7 @@ def apply(app: QApplication, theme_name: str) -> dict[str, str]:
     QMainWindow, QDialog {{ background: {c['window']}; }}
     QFrame#card {{ background: {c['surface']}; border: {bw} solid {c['border']}; border-radius: 12px; }}
     QFrame#topbar {{ background: {c['surface']}; border: {bw} solid {c['border']}; border-radius: 12px; }}
+    QFrame#banner {{ background: {c['hover']}; border: {bw} solid {c['accent']}; border-radius: 10px; }}
     QLabel#title {{ font-weight: 600; }}
     QLabel#muted, QLabel#hint {{ color: {c['muted']}; }}
     QLabel#empty {{ color: {c['muted']}; }}

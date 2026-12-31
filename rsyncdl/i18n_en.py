@@ -508,8 +508,6 @@ EN: dict[str, str] = {
         'Remote files',
     'Invio o doppio clic per aprire una cartella. Trascina a destra, premi Ctrl+D o «Scarica» per scaricare. Menu contestuale: tasto destro o Maiusc+F10.':
         'Enter or double-click to open a folder. Drag to the right, press Ctrl+D or «Download» to download. Context menu: right click or Shift+F10.',
-    '<h3>Nessuna VM collegata</h3><p>1. Inserisci host, utente e chiave SSH nella barra in alto<br>(oppure apri <b>Gestione siti</b> con Ctrl+S)<br>2. Se i file appartengono a <b>www-data</b> (Nextcloud) spunta <b>Usa sudo</b><br>3. Premi <b>Connetti</b></p><p>Poi trascina file e cartelle verso destra per scaricarli con rsync.</p>':
-        '<h3>No VM connected</h3><p>1. Enter host, user and SSH key in the top bar<br>(or open the <b>Site manager</b> with Ctrl+S)<br>2. If the files belong to <b>www-data</b> (Nextcloud) tick <b>Use sudo</b><br>3. Press <b>Connect</b></p><p>Then drag files and folders to the right to download them with rsync.</p>',
     '{dirs} cartelle, {files} file ({size} in questa cartella)':
         '{dirs} folders, {files} files ({size} in this folder)',
     'Impossibile aprire la cartella remota':
@@ -748,8 +746,6 @@ EN: dict[str, str] = {
         'Download the items selected on the left into the local folder open on the right (Ctrl+D)',
     'Coda trasferimenti':
         'Transfer queue',
-    'Opzioni rsync':
-        'rsync options',
     'Log':
         'Log',
     'Messaggi del programma e riepiloghi di rsync':
@@ -788,8 +784,6 @@ EN: dict[str, str] = {
         'Quick guide',
     'Informazioni…':
         'About…',
-    'host o IP':
-        'host or IP',
     'utente':
         'user',
     'password (opzionale)':
@@ -802,14 +796,10 @@ EN: dict[str, str] = {
         'Site manager (Ctrl+S)',
     'Connetti':
         'Connect',
-    'Collegati alla VM (Invio in un campo della barra)':
-        'Connect to the VM (Enter in any field of the bar)',
     'Avvia subito':
         'Start immediately',
     'Avvia la coda appena aggiungi un download':
         'Start the queue as soon as you add a download',
-    'Elenco dei download. Seleziona una riga e usa Pausa, Riprendi o Annulla; Invio apre il log.':
-        'List of downloads. Select a row and use Pause, Resume or Cancel; Enter opens the log.',
     'La coda è vuota.\nSeleziona file o cartelle nel pannello remoto a sinistra e trascinali a destra, oppure premi Ctrl+D.':
         'The queue is empty.\nSelect files or folders in the remote pane on the left and drag them to the right, or press Ctrl+D.',
     '&Trasferimenti simultanei':
@@ -928,8 +918,6 @@ EN: dict[str, str] = {
         'ERROR - {title}: {msg}',
     'La lingua cambierà al prossimo avvio. Riavviare ora?':
         'The language will change at the next start. Restart now?',
-    '(connessione rapida)':
-        '(quick connect)',
     'Coda: {pct}%':
         'Queue: {pct}%',
     'Connessione…':
@@ -946,8 +934,6 @@ EN: dict[str, str] = {
         'WARNING',
     'Si è verificato un errore imprevisto. Il programma prova a continuare.\n\nDettagli salvati in:\n{path}':
         'An unexpected error occurred. The program will try to continue.\n\nDetails saved in:\n{path}',
-    'Remoto (VM)':
-        'Remote (VM)',
     'Nome':
         'Name',
     'Modificato':
@@ -1054,36 +1040,20 @@ EN: dict[str, str] = {
         'Not connected',
     'Automatica (lingua del sistema)':
         'Automatic (system language)',
-    'S&ito':
-        'S&ite',
-    'Siti salvati (Gestione siti, Ctrl+S)':
-        'Saved sites (Site manager, Ctrl+S)',
-    'Nome o indirizzo IP della VM':
-        'Name or IP address of the VM',
-    'Utente SSH':
-        'SSH user',
     'Porta SSH':
         'SSH port',
     'Chiave privata SSH. Vuoto = chiavi predefinite o ssh-agent':
         'SSH private key. Empty = default keys or ssh-agent',
-    'Password SSH: resta solo in memoria, non viene mai salvata. Meglio le chiavi.':
-        'SSH password: kept in memory only, never saved. Keys are better.',
     'Avvia coda':
         'Start queue',
     'Avvia i trasferimenti in coda':
         'Start the queued transfers',
     'Pausa':
         'Pause',
-    'Ferma i selezionati: riprendendo, rsync continua dai file parziali':
-        'Stop the selected items: when resumed, rsync continues from the partial files',
     'Riprendi':
         'Resume',
-    'Riprende (o ritenta) i selezionati':
-        'Resume (or retry) the selected items',
     'Annulla':
         'Cancel',
-    'Annulla i selezionati (i file già scaricati restano)':
-        'Cancel the selected items (files already downloaded are kept)',
     'Rimuovi conclusi':
         'Remove finished',
     'Toglie dalla lista i trasferimenti completati o annullati':
@@ -1332,4 +1302,116 @@ EN: dict[str, str] = {
         'TUS: upload not accepted ({status}).',
     'WebDAV: rinomina finale non riuscita ({status}).':
         'WebDAV: final rename failed ({status}).',
+    'Tipo di rete non riconosciuto: uso le opzioni indicate a mano.':
+        'Network type not recognised: using the options set by hand.',
+    'Rete locale: copio senza compressione, fino a {n} trasferimenti insieme.':
+        'Local network: copying without compression, up to {n} transfers at once.',
+    'Internet o VPN: copio con compressione, fino a {n} trasferimenti insieme.':
+        'Internet or VPN: copying with compression, up to {n} transfers at once.',
+    "Scrivi l'indirizzo del server, es. utente@192.168.1.10":
+        'Type the server address, e.g. user@192.168.1.10',
+    'Indirizzo non riconosciuto: {text}. Scrivilo come utente@server oppure utente@server:porta.':
+        'Address not recognised: {text}. Write it as user@server or user@server:port.',
+    'Nel comando incollato manca il server (es. ssh utente@server).':
+        'The pasted command has no server (e.g. ssh user@server).',
+    "<h3>Nessun server collegato</h3><p>Scrivi l'indirizzo nella barra in alto, per esempio <b>utente@192.168.1.10</b>,<br>e premi <b>Invio</b>. I server già usati li trovi nell'elenco dello stesso campo.</p><p>Al resto pensa il programma: chiede la password solo se serve, propone sudo<br>se una cartella è protetta e riconosce da solo Nextcloud.</p><p>Poi trascina file e cartelle verso destra per scaricarli.</p>":
+        '<h3>No server connected</h3><p>Type the address in the top bar, for example <b>user@192.168.1.10</b>,<br>and press <b>Enter</b>. Servers you have used are listed in the same field.</p><p>The program takes care of the rest: it asks for the password only when needed, offers sudo<br>if a folder is protected and recognises Nextcloud by itself.</p><p>Then drag files and folders to the right to download them.</p>',
+    'Opzioni':
+        'Options',
+    "utente@server, oppure scegli dall'elenco un server già usato":
+        'user@server, or pick a server you have used from the list',
+    '&Dettagli':
+        '&Details',
+    'Dettagli':
+        'Details',
+    "Mostra o nasconde utente, porta, chiave, password e sudo. Di solito non servono: bastano l'indirizzo e Invio.":
+        'Shows or hides user, port, key, password and sudo. Usually not needed: the address and Enter are enough.',
+    "Collegati al server (Invio nel campo dell'indirizzo)":
+        'Connect to the server (Enter in the address field)',
+    'Se&rver':
+        'Se&rver',
+    'Server':
+        'Server',
+    "Indirizzo del server: utente@server, utente@server:porta, oppure il comando ssh incollato. Nell'elenco trovi i server già usati e quelli di ~/.ssh/config. Invio per collegarti.":
+        'Server address: user@server, user@server:port, or a pasted ssh command. The list holds the servers you have used and those in ~/.ssh/config. Press Enter to connect.',
+    'Password':
+        'Password',
+    "Password SSH: resta solo in memoria, non viene mai salvata. Se serve e non l'hai scritta, il programma la chiede da solo.":
+        'SSH password: kept in memory only, never saved. If it is needed and you have not typed it, the program asks for it.',
+    "Elenco dei download. Pausa, Riprendi e Annulla agiscono sulle righe selezionate, o su tutte se non ce n'è nessuna selezionata; Invio apre il log.":
+        'List of downloads. Pause, Resume and Cancel act on the selected rows, or on all of them when none is selected; Enter opens the log.',
+    'Scegli da solo &compressione e trasferimenti simultanei (consigliato)':
+        'Pick &compression and simultaneous transfers automatically (recommended)',
+    'Il programma guarda se il server è in rete locale o oltre Internet/VPN e regola da solo compressione e numero di trasferimenti simultanei. Togli la spunta per deciderli a mano nelle opzioni avanzate.':
+        'The program checks whether the server is on the local network or across the Internet/VPN and sets compression and the number of simultaneous transfers by itself. Untick to set them by hand in the advanced options.',
+    'Dopo la connessione qui leggi cosa è stato scelto.':
+        'After connecting, this line says what was chosen.',
+    'Opzioni &avanzate':
+        '&Advanced options',
+    'Opzioni avanzate':
+        'Advanced options',
+    'Mostra o nasconde le opzioni tecniche di rsync. I valori predefiniti vanno bene quasi sempre.':
+        'Shows or hides the technical rsync options. The defaults are fine almost always.',
+    'Nessuna cartella locale da aprire per questo elemento.':
+        'No local folder to open for this item.',
+    'Cartella protetta: controllo se sul server si può usare sudo…':
+        'Protected folder: checking whether sudo can be used on the server…',
+    'Da ora i file di questo server si leggono con sudo.':
+        'From now on the files on this server are read with sudo.',
+    '<b>Nextcloud trovato</b>: {n} utenti in {path}. Anteprime e cache verranno saltate.':
+        '<b>Nextcloud found</b>: {n} users in {path}. Previews and caches will be skipped.',
+    "Chiudi l'avviso":
+        'Close the notice',
+    'Nasconde questo avviso':
+        'Hides this notice',
+    "Utente SSH. Vuoto = quello scritto nell'indirizzo o in ~/.ssh/config":
+        'SSH user. Empty = the one in the address or in ~/.ssh/config',
+    'Scegli la chiave':
+        'Choose the key',
+    'Ferma i trasferimenti selezionati, o tutti se non ne hai selezionato nessuno: riprendendo si continua dai file parziali':
+        'Stops the selected transfers, or all of them if none is selected: resuming continues from the partial files',
+    'Riprende o ritenta i selezionati; senza selezione, tutti quelli in pausa o falliti':
+        'Resumes or retries the selected ones; with no selection, all paused or failed ones',
+    'Annulla i selezionati, o tutti se non ne hai selezionato nessuno (i file già scaricati restano)':
+        'Cancels the selected ones, or all of them if none is selected (files already downloaded are kept)',
+    'Apri cartella':
+        'Open folder',
+    "Apre la cartella in cui sono arrivati i file dell'elemento selezionato (o dell'ultimo scaricato)":
+        'Opens the folder where the files of the selected item (or of the last download) arrived',
+    'Compressione e trasferimenti simultanei si decidono nelle opzioni avanzate.':
+        'Compression and simultaneous transfers are set in the advanced options.',
+    'Nextcloud trovato: {n} utenti in {path}':
+        'Nextcloud found: {n} users in {path}',
+    'Da ~/.ssh/config':
+        'From ~/.ssh/config',
+    "Server ricordato come «{name}»: la prossima volta lo trovi nell'elenco.":
+        'Server remembered as «{name}»: next time you will find it in the list.',
+    'Cartella protetta':
+        'Protected folder',
+    'Questa cartella si può leggere solo come amministratore, e su questo server sudo funziona senza password.\n\nVuoi che il programma legga i file con sudo? La scelta viene ricordata per questo server; il programma non modifica e non cancella mai nulla sul server.':
+        'This folder can only be read as administrator, and on this server sudo works without a password.\n\nShould the program read files with sudo? The choice is remembered for this server; the program never changes or deletes anything on the server.',
+    'Va bene: niente sudo per questa connessione.':
+        'All right: no sudo for this connection.',
+    'Ho provato anche con sudo, ma sul server «sudo -n rsync» chiede la password. Per permetterlo, sul server esegui «sudo visudo -f /etc/sudoers.d/rsyncdl» e aggiungi la riga:\n{user} ALL=(root) NOPASSWD: /usr/bin/rsync':
+        'I also tried sudo, but on the server «sudo -n rsync» asks for a password. To allow it, on the server run «sudo visudo -f /etc/sudoers.d/rsyncdl» and add the line:\n{user} ALL=(root) NOPASSWD: /usr/bin/rsync',
+    'Il server non ha accettato la chiave SSH.':
+        'The server did not accept the SSH key.',
+    'Password non accettata.':
+        'Password not accepted.',
+    'Apri i dati':
+        'Open the data',
+    'Apre la data directory di Nextcloud nel pannello del server':
+        'Opens the Nextcloud data directory in the server pane',
+    'Scegli gli utenti…':
+        'Choose users…',
+    'Apre la scheda Nextcloud per scegliere quali utenti scaricare':
+        'Opens the Nextcloud tab to choose which users to download',
+    'Su questo server sembra esserci <b>Nextcloud</b>, ma i suoi dati si leggono solo con sudo.':
+        'This server seems to host <b>Nextcloud</b>, but its data can only be read with sudo.',
+    'Password di {user}:':
+        'Password for {user}:',
+    'Controlla che sudo funzioni senza password e lo usa per leggere i file':
+        'Checks that sudo works without a password and uses it to read the files',
+    'tuoutente':
+        'youruser',
 }

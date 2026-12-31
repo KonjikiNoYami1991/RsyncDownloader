@@ -36,6 +36,9 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
 ## Funzioni
 
 - **Doppio pannello**: remoto a sinistra, locale a destra. Si scarica con il trascinamento, con il pulsante «Scarica ▶» o con Ctrl+D.
+- **Si collega con un campo solo**: scrivi `utente@server` (anche `utente@server:porta`, `ssh://…` o il comando `ssh …` incollato così com'è) e premi Invio. I server già usati vengono ricordati da soli e proposti insieme agli host di `~/.ssh/config`.
+- **Chiede solo quando serve**: la password viene chiesta se il server rifiuta la chiave; se una cartella è protetta, il programma controlla che `sudo` funzioni e propone di usarlo; Nextcloud viene riconosciuto da solo dopo la connessione.
+- **Si regola da solo**: compressione e trasferimenti simultanei vengono scelti guardando se il server è in rete locale o oltre Internet/VPN. Le opzioni tecniche restano disponibili sotto «Opzioni avanzate».
 - **Solo rsync e SSH**: la navigazione remota usa `rsync --list-only`, quindi sul server servono soltanto `sshd` e `rsync`. Funziona anche quando i file si leggono solo con `sudo`.
 - **Ripresa automatica**: i file interrotti restano in `.rsync-partial` e il download riparte da lì. Vale per pausa, rete caduta, VM riavviata o programma chiuso, e anche per i file grandi verso FTP/FTPS, SFTP, WebDAV e S3.
 - **Retry intelligenti**: rete, timeout e SSH caduto si ritentano da soli, con attesa crescente (10 s, 20 s, 40 s… fino a 5 minuti).
@@ -51,7 +54,7 @@ L'interfaccia ricorda il browser SSH di MobaXterm e FileZilla: **a sinistra la V
   - avvisa se è attiva la **cifratura lato server**;
   - preset che salta anteprime, cache e upload incompleti;
   - modalità manutenzione via `occ`, anche automatica durante la coda.
-- **Gestione siti** come in FileZilla. I profili si salvano, le password mai.
+- **Gestione siti** come in FileZilla, per chi vuole rinominare o ritoccare i server ricordati. Le password non si salvano mai.
 - **Coda** con avanzamento, velocità, tempo rimasto, file corrente, pausa/riprendi/annulla e log rsync completo per ogni elemento.
 - **Controllo dello spazio libero** prima di scaricare.
 - **Destinazioni remote senza doppio passaggio**: si può scaricare dalla VM direttamente su un altro server SSH, una share SMB/NFS, SFTP, FTP/FTPS, WebDAV (Nextcloud, ownCloud…), S3 o qualsiasi remote rclone. I dati non vengono mai salvati in locale per poi essere ricopiati.
@@ -189,7 +192,7 @@ Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una car
      sudo setfacl -R -m u:utente:rX /percorso/della/data
      ```
 
-   - **sudo senza password solo per rsync**: in quel caso spunta *Usa sudo*. Crea la regola con `sudo visudo -f /etc/sudoers.d/rsyncdl`:
+   - **sudo senza password solo per rsync**: il programma propone da solo di usarlo quando trova una cartella protetta. Crea la regola con `sudo visudo -f /etc/sudoers.d/rsyncdl`:
 
      ```text
      utente ALL=(root) NOPASSWD: /usr/bin/rsync
@@ -199,11 +202,16 @@ Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una car
 
 ## Uso dell'interfaccia grafica
 
-1. **Connetti**: inserisci host, utente e (se serve) la chiave nella barra in alto, spunta *Usa sudo* se necessario e premi **Connetti**. Con *File → Gestione siti* (Ctrl+S) salvi i profili come in FileZilla.
+1. **Connetti**: scrivi l'indirizzo nella barra in alto, per esempio `admin@192.168.1.10`, e premi Invio. Vanno bene anche `admin@server:2222`, `ssh://admin@server:2222/percorso` e il comando `ssh -p 2222 admin@server` incollato così com'è.
+   - Il server viene ricordato: la volta dopo lo scegli dall'elenco dello stesso campo, dove compaiono anche gli host di `~/.ssh/config`. All'avvio trovi già pronto l'ultimo usato.
+   - Se il server rifiuta la chiave, il programma chiede la password (non viene mai salvata).
+   - Se apri una cartella che il tuo utente non può leggere, il programma controlla se `sudo -n rsync` funziona e ti chiede se usarlo; la risposta vale per quel server anche le volte successive.
+   - Se sul server c'è Nextcloud, un avviso nel pannello ti porta ai dati o alla scelta degli utenti.
+   - Porta, chiave, password e sudo si possono sempre impostare a mano con **Dettagli**; *File → Gestione siti* (Ctrl+S) serve per rinominare, ritoccare o eliminare i server ricordati.
 2. **Naviga a sinistra** nella VM: Invio o doppio clic per entrare, Backspace per salire, Ctrl+L per scrivere un percorso.
 3. **Scegli a destra** la cartella locale di destinazione: il badge mostra lo spazio libero.
 4. **Scarica**: trascina da sinistra a destra, oppure seleziona e premi **Scarica ▶** o Ctrl+D. Con il tasto destro hai anche *Scarica in…*, *Calcola dimensione* e *Copia percorso*.
-5. **Coda**: avanzamento, velocità, tempo rimasto e file corrente. Pausa, Riprendi (anche per ritentare i falliti), Annulla e Apri log. Alla fine parte la verifica a checksum.
+5. **Coda**: avanzamento, velocità, tempo rimasto e file corrente. Pausa, Riprendi (anche per ritentare i falliti) e Annulla agiscono sulle righe selezionate, oppure su tutta la coda se non ne hai selezionata nessuna. Alla fine parte la verifica a checksum; **Apri cartella** ti porta ai file scaricati e **Apri log** all'elenco completo.
 
 ### Scorciatoie da tastiera
 
@@ -220,12 +228,26 @@ Con `build.sh` (Linux/macOS) o `build.bat`/`build.ps1` (Windows) ottieni una car
 | Alt+lettera sottolineata | vai al campo corrispondente |
 | F1 | guida rapida |
 
-### Opzioni rsync (scheda «Opzioni rsync»)
+### Opzioni (scheda «Opzioni»)
+
+In alto ci sono le poche scelte che servono davvero; il resto è sotto **Opzioni avanzate**, che si apre da sola se in passato avevi cambiato qualcosa.
+
+Con **Scegli da solo compressione e trasferimenti simultanei** (attiva nelle nuove installazioni) il programma guarda l'indirizzo del server dopo la connessione:
+
+| Rete | Cosa sceglie |
+|---|---|
+| locale (indirizzo privato) | niente compressione, fino a 3 trasferimenti insieme |
+| Internet o VPN (indirizzo pubblico, compreso l'intervallo 100.64.0.0/10 usato da Tailscale) | compressione, fino a 2 trasferimenti insieme |
+| non determinabile (es. ProxyJump, nome non risolto) | i valori indicati a mano |
+
+![Scheda Opzioni: l'essenziale in alto, il resto sotto «Opzioni avanzate»](docs/screenshot-it-dark-opzioni.png)
+
+Sotto la casella leggi cosa è stato scelto. Chi aggiorna da una versione precedente e aveva già impostato compressione o trasferimenti simultanei trova la casella spenta e i propri valori intatti. Una VPN che usa indirizzi privati viene trattata come rete locale: in quel caso togli la spunta e attiva la compressione a mano.
 
 | Opzione | Quando usarla |
 |---|---|
-| Trasferimenti simultanei + Dividi le cartelle | LAN veloce e CPU con più core: 3-4 rsync in parallelo |
 | Limite di banda | non saturare rete o disco di una VM in produzione |
+| Trasferimenti simultanei + Dividi le cartelle | LAN veloce e CPU con più core: 3-4 rsync in parallelo |
 | Compressione | solo su Internet/VPN lente; foto e video non si comprimono |
 | Copia senza delta | LAN gigabit o più veloce |
 | Ripresa accodando | file enormi (immagini disco, video) |
@@ -319,7 +341,7 @@ Come funziona:
 
 #### Ripresa dei file grandi con rclone
 
-Da solo rclone non riprende i file interrotti: se un trasferimento fallisce cancella il parziale e la volta dopo riparte da zero. Per questo i file grandi (soglia predefinita 64 MiB, modificabile in *Opzioni rsync*) non passano da rclone ma da un motore di ripresa che usa i comandi nativi di ogni protocollo. La VM viene letta dal punto giusto con `rclone cat --offset`, sempre in streaming. I file piccoli restano a rclone, che è più efficiente.
+Da solo rclone non riprende i file interrotti: se un trasferimento fallisce cancella il parziale e la volta dopo riparte da zero. Per questo i file grandi (soglia predefinita 64 MiB, modificabile in *Opzioni → Opzioni avanzate*) non passano da rclone ma da un motore di ripresa che usa i comandi nativi di ogni protocollo. La VM viene letta dal punto giusto con `rclone cat --offset`, sempre in streaming. I file piccoli restano a rclone, che è più efficiente.
 
 | Destinazione | Ripresa | Come |
 |---|---|---|
@@ -369,7 +391,7 @@ Le chiavi S3 si leggono da `AWS_ACCESS_KEY_ID` e `AWS_SECRET_ACCESS_KEY`.
 
 ## Recuperare i dati di Nextcloud
 
-1. Collegati con *Usa sudo* (o con l'ACL di sola lettura), apri la scheda **Nextcloud** e premi **Rileva**. Il programma:
+1. Collegati: il programma cerca Nextcloud da solo e, se lo trova, lo dice nel pannello del server (se i dati si leggono solo con sudo, propone di usarlo). Si può sempre rifare a mano dalla scheda **Nextcloud** con **Rileva**, anche indicando la data directory. Il programma:
    - legge `config.php` nei percorsi più comuni e ricava `datadirectory`;
    - elenca gli utenti (le cartelle che contengono `files/`) e le Group folders;
    - **avvisa se è attiva la cifratura lato server**. In quel caso i file sul disco sono cifrati e vanno prima decifrati con `occ encryption:decrypt-all`, oppure scaricati dal client Nextcloud.
@@ -389,6 +411,7 @@ Le chiavi S3 si leggono da `AWS_ACCESS_KEY_ID` e `AWS_SECRET_ACCESS_KEY`.
 
 ## Velocità: consigli per 50 GB e oltre
 
+- Di suo il programma sceglie compressione e trasferimenti simultanei in base alla rete (vedi [Opzioni](#opzioni-scheda-opzioni)). I consigli qui sotto servono per spingere oltre, dalle opzioni avanzate.
 - **LAN gigabit o più veloce**:
   - cifrario `aes128-gcm@openssh.com` nel sito (CPU con AES-NI);
   - «Copia senza delta»;
@@ -443,7 +466,7 @@ Progettata seguendo le WCAG 2.1/2.2 livello AA.
 | *Autenticazione rifiutata* | utente, chiave o password errati; prova `ssh utente@host` da terminale |
 | *La chiave dell'host è cambiata* | VM reinstallata? Verifica, poi `ssh-keygen -R <host>` |
 | *sudo chiede la password* | manca la regola NOPASSWD (vedi [Preparare la VM](#preparare-la-vm)) |
-| *Permesso negato su …* | i file sono di `www-data`: attiva *Usa sudo* o l'ACL di sola lettura |
+| *Permesso negato su …* | i file sono di `www-data`: il programma propone sudo se sul server funziona senza password, altrimenti crea la regola NOPASSWD o l'ACL di sola lettura |
 | *rsync non è installato sulla VM* | `sudo apt install rsync` sulla VM |
 | *Trovato openrsync* (macOS) | `brew install rsync` |
 | *Nessun rsync utilizzabile* (Windows) | installa cwRsync, MSYS2 o WSL; poi *Strumenti → rsync locale…* |
